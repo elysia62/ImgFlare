@@ -14,17 +14,15 @@
 1. 创建一个私有 R2 桶，以及该桶的读写访问密钥。
 2. 创建 Turnstile Managed widget，允许访问图床的域名。
 3. 在 Cloudflare Workers 中连接本仓库，根目录选择 `/`。
-4. 填写下表的构建配置和版本变量，然后部署。D1 名称使用 `imgflare-db`。
+4. 填写下表的构建配置，然后部署。D1 名称使用 `imgflare-db`。
 5. 部署完成后，在 Worker 的 **Settings → Variables and Secrets** 中添加运行时配置，保存并部署使其生效，再打开 `/login`。
 
 | 构建配置 | 值 |
 |---|---|
 | Build command | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh -s -- -y --profile minimal --default-toolchain stable && . "$HOME/.cargo/env" && bun run build` |
 | Deploy command | `bun run deploy` |
-| Build variable | `BUN_VERSION=1.4.4` |
-| Build variable | `NODE_VERSION=26.13.0` |
 
-构建侧只需上述 Node/Bun 版本设置。以下九项填写在 Worker 的 **Settings → Variables and Secrets**（运行时配置）中：
+以下九项填写在 Worker 的 **Settings → Variables and Secrets**（运行时配置）中：
 
 | 名称 | 内容 | 类型 |
 |---|---|---|
@@ -40,21 +38,19 @@
 
 部署脚本先确认 D1 数据库存在（首次部署按配置的名称创建），执行迁移成功后，再发布 Worker。迁移失败会停止发布。账号、Turnstile 和 R2 配置在运行时读取；部署脚本不读取或上传 `.dev.vars`，重新部署会保留控制台里的运行时变量和密钥。首次部署后，需补齐这九项配置才能正常登录和使用。[Cloudflare 配置说明](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/#build-variables-and-secrets)
 
-已有部署只需保留运行时的这九项配置，可删除 **Settings → Build → Build variables and secrets** 中同名的九项。请先确保仓库已更新为当前部署脚本，再触发部署。保留 `NODE_VERSION`、`BUN_VERSION` 以及部署认证所需的 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`（如果手动配置过）。
+已有部署只需保留运行时的这九项配置，可删除 **Settings → Build → Build variables and secrets** 中同名的九项及旧的 `NODE_VERSION`、`BUN_VERSION`。若运行时配置中也添加过这两个版本变量，同样可以删除。请先确保仓库已更新为当前配置和部署脚本，再触发部署。保留部署认证所需的 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`（如果手动配置过）。
 
 R2 使用 S3 API，不需要绑定。[init_01.sql](backend/migrations/init_01.sql) 是初始化基线，后续变更放在新的迁移文件中；[schema.sql](backend/schema.sql) 是应用全部迁移后的恢复结构，集成测试会校验两者一致。
 
 `init_02.sql` 已经并入 `init_01.sql` 后删除。已部署的数据库记录着执行过的迁移名，重放同一文件名会被跳过，所以结构变更从 `init_03.sql` 起继续编号，不复用已执行过的文件名。
 
-已有部署升级：在 Cloudflare 的 Build variables 中将 `NODE_VERSION` 改为 `26.13.0`、`BUN_VERSION` 改为 `1.4.4`，保持 Deploy command 为 `bun run deploy`，重新部署即可。脚本会自动执行 `init_03.sql` 和 `init_04.sql`，新增缩略图索引和备份任务锁，并清理冗余索引与旧 Token 时间戳记录，不需要重建数据库或重跑初始化。直接使用 `wrangler deploy` 时，需先运行 `bun run db:migrate:remote`。
+已有部署升级：保持 Deploy command 为 `bun run deploy`，重新部署即可。脚本会自动执行 `init_03.sql` 和 `init_04.sql`，新增缩略图索引和备份任务锁，并清理冗余索引与旧 Token 时间戳记录，不需要重建数据库或重跑初始化。直接使用 `wrangler deploy` 时，需先运行 `bun run db:migrate:remote`。
 
 `SESSION_SECRET` 生成一次后保持不变；修改它会使已有登录失效。会话有效期为 7 天。同一 IP 在 15 分钟内最多尝试登录 8 次，成功登录后重置计数；并发请求和人机验证失败也计入次数。
 
 部署后打开 `/login`。可在 Worker 的 **Domains & Routes** 中绑定自定义域名，并同步添加到 Turnstile 允许的域名中。
 
 ## 本地开发
-
-需要 Bun 1.4.4、Node.js 26 LTS（26.13.0 起，见 `.node-version`）和 Rust stable（含 `wasm32-unknown-unknown` 目标）。构建脚本按 `Cargo.lock` 选择 wasm-bindgen 版本。
 
 ```sh
 bun install --frozen-lockfile
@@ -171,7 +167,7 @@ backend/
   src/          Rust Worker、SQL 备份查询
   migrations/   D1 数据库迁移
   schema.sql    SQL 备份的完整恢复结构
-  entry.mjs     Worker 入口及请求体限额
+  entry.ts      Worker 入口及请求体限额
 web/
   frontend/     管理面板页面、样式及 TypeScript
   userscript/   油猴源码、元数据及可安装脚本

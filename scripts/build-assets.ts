@@ -1,4 +1,5 @@
 import { build, context } from "esbuild";
+import type { BuildOptions } from "esbuild";
 import { mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -12,7 +13,7 @@ async function buildFrontend() {
   await mkdir(dist, { recursive: true });
   await Promise.all(staticFiles.map((file) => Bun.write(`${dist}/${file}`, Bun.file(`${root}/web/frontend/${file}`))));
 
-  const options = {
+  const options: BuildOptions = {
     absWorkingDir: root,
     entryPoints: [`${root}/web/frontend/src/main.ts`],
     bundle: true,
@@ -32,11 +33,11 @@ async function buildFrontend() {
   }
 }
 
-async function verifyLocalReferences(dist) {
+async function verifyLocalReferences(dist: string) {
   for (const page of staticFiles.filter((file) => file.endsWith(".html"))) {
     const html = await Bun.file(`${dist}/${page}`).text();
     for (const [, ref] of html.matchAll(/(?:src|href)="(\/[^\/][^"]*)"/g)) {
-      const path = ref.split(/[?#]/)[0];
+      const path = ref!.split(/[?#]/)[0]!;
       if (path.startsWith("/api/")) continue;
       if (!(await Bun.file(`${dist}${path}`).exists())) {
         throw new Error(`Missing asset: ${page} -> ${ref}`);

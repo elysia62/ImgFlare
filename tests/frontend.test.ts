@@ -99,7 +99,7 @@ test.each([
   const names = ['upload','files','settings'];
   const tabs = names.map(name => Object.assign(new Element(), {dataset:{tab:name}}));
   const panels = names.map(name => Object.assign(new Element(), {id:`panel-${name}`}));
-  const stored = new Map([['pih_active_tab',saved]]);
+  const stored = new Map<string, string>([['pih_active_tab',saved]]);
   Object.assign(document, {querySelectorAll: (selector: string) => selector === '.tab' ? tabs : panels});
   Object.assign(window, {
     location: {hash},
@@ -212,7 +212,7 @@ test('search supersedes an in-flight load and ignores late results and finalizer
 test('clear and dismiss retain hashing and checking work until it finishes', async () => {
   const bytes = deferred<ArrayBuffer>();
   const checked = deferred<Response>();
-  globalThis.fetch = (() => checked.promise) as typeof fetch;
+  globalThis.fetch = Object.assign(() => checked.promise, {preconnect: fetch.preconnect});
   const input = new File(['sample'],'sample.png');
   input.arrayBuffer = () => bytes.promise;
   const queue = new UploadQueue(1024);
@@ -236,10 +236,10 @@ test('clear and dismiss retain hashing and checking work until it finishes', asy
 
 test('retry cannot bypass file size or extension validation', async () => {
   let requests = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = Object.assign(async () => {
     requests++;
     return Response.json({success:true,exists:false});
-  }) as typeof fetch;
+  }, {preconnect: fetch.preconnect});
   const queue = new UploadQueue(4);
   queue.add([new File(['oversized'],'large.png'),new File(['x'],'small.txt')]);
   const rejected = queue.list();

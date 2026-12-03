@@ -8,21 +8,48 @@ import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import type { MiniflareOptions, MiniflareWorkerConfig, Request as RuntimeRequest, RequestInit as RuntimeRequestInit, Response as RuntimeResponse } from 'miniflare';
+import type { CreatedToken, DuplicateCheckResult, FileListResponse, UploadResult } from '../web/shared/types.ts';
 
 // Miniflare is provided by the project's pinned Wrangler dependency.
 const requireWrangler = createRequire(import.meta.resolve('wrangler/package.json'));
-const { Miniflare, Response, FormData, Log, LogLevel } = requireWrangler('miniflare');
+const { Miniflare, Response, FormData, Log, LogLevel } = requireWrangler('miniflare') as typeof import('miniflare');
+type Database = Awaited<ReturnType<InstanceType<typeof Miniflare>['getD1Database']>>;
+interface ScriptRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  data?: string | InstanceType<typeof FormData>;
+  anonymous?: boolean;
+  onload: (response: { status: number; responseText: string }) => void;
+}
+interface PasteEvent {
+  clipboardData: { files: File[]; items: [] };
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+// The tests assert the expected response fields below. Keep JSON typing at the
+// transport boundary so the fixtures and assertions can be checked by tsc.
+async function responseBody<T>(response: { json(): Promise<unknown> }): Promise<T> {
+  return await response.json() as T;
+}
 const root = fileURLToPath(new URL('..', import.meta.url));
 const state = await mkdtemp(join(tmpdir(), 'imgflare-test-'));
 const origin = 'https://imgflare.test';
-const objects = new Map();
+const objects = new Map<string, { bytes: Buffer; headers: Record<string, string> }>();
+function storedObject(path: string) {
+  const object = objects.get(path);
+  assert.ok(object, `missing stored object: ${path}`);
+  return object;
+}
 let rejectBackup = false;
 let backupWrites = 0;
 let rejectDelete = false;
 let imageReads = 0;
-let beforePut = async () => {};
-let afterPut = async () => {};
-let beforeDelete = async () => {};
+let beforePut: (key: string) => Promise<void> = async () => {};
+let afterPut: (key: string) => Promise<void> = async () => {};
+let beforeDelete: (key: string) => Promise<void> = async () => {};
 const bindings = {
   ADMIN_USERNAME: 'test-admin',
   ADMIN_PASSWORD: randomBytes(24).toString('hex'),
@@ -35,7 +62,7 @@ const bindings = {
   R2_BUCKET: 'imgflare-test',
 };
 
-const manifest = {
+const manifest: MiniflareWorkerConfig['manifest'] = {
   mainModule: 'shim.mjs',
   modulesRoot: resolve(root, 'dist/worker'),
   modules: {
@@ -43,14 +70,14 @@ const manifest = {
     'index_bg.wasm': { type: 'wasm', contents: await readFile(resolve(root, 'dist/worker/index_bg.wasm')) },
   },
 };
-const outbound = async (request) => {
+const outbound = async (request: RuntimeRequest) => {
     const url = new URL(request.url);
     if (url.hostname === 'challenges.cloudflare.com') {
       const form = new URLSearchParams(await request.text());
       return Response.json({ success: form.get('response') === 'valid-test-challenge' });
     }
     assert.equal(url.hostname, bindings.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com');
-    assert.match(request.headers.get('authorization'), /^AWS4-HMAC-SHA256 /);
+    assert.match(request.headers.get('authorization') ?? '', /^AWS4-HMAC-SHA256 /);
     const key = url.pathname;
     if (request.method === 'PUT') {
       if (rejectBackup && key.endsWith('/back/latest.sql')) return new Response('unavailable', { status: 503 });
@@ -75,16 +102,18 @@ const outbound = async (request) => {
     if (request.method === 'GET') imageReads++;
     const range = request.headers.get('range');
     let bytes = object.bytes;
-    const headers = { ...object.headers, etag: '"test-etag"', 'last-modified': 'Thu, 01 Oct 2026 00:00:00 GMT' };
+    const headers: Record<string, string> = { ...object.headers, etag: '"test-etag"', 'last-modified': 'Thu, 01 Oct 2026 00:00:00 GMT' };
     if (range) {
-      const [,start,end] = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      assert.ok(match);
+      const [,start,end] = match;
       bytes = bytes.subarray(Number(start),Number(end)+1);
       headers['content-range'] = `bytes ${start}-${end}/${object.bytes.length}`;
     }
     headers['content-length'] = String(bytes.length);
     return new Response(request.method === 'HEAD' ? null : bytes, { status: range ? 206 : 200, headers });
   };
-const runtimeOptions = (values) => ({
+const runtimeOptions = (values: typeof bindings): MiniflareOptions => ({
   resourcePersistencePath: state,
   telemetry: { enabled: false },
   log: new Log(LogLevel.NONE),
@@ -98,7 +127,7 @@ const runtimeOptions = (values) => ({
         ...Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { type: 'json', value }])),
         DB: { type: 'd1', id: 'source' },
         RESTORE: { type: 'd1', id: 'restore' },
-        ASSETS: { type: 'fetcher', handler: async (request) => {
+        ASSETS: { type: 'fetcher', handler: async (request: RuntimeRequest) => {
           const name = new URL(request.url).pathname;
           assert.ok(['/index.html', '/login.html'].includes(name));
           return new Response(await readFile(resolve(root, 'dist/assets' + name)), {
@@ -111,17 +140,17 @@ const runtimeOptions = (values) => ({
   })),
 });
 const mf = new Miniflare(runtimeOptions(bindings));
-const call = (path, init = {}) => mf.dispatchFetch(origin + path, { redirect: 'manual', ...init });
-const json = (body) => JSON.stringify(body);
+const call = (path: string, init: RuntimeRequestInit = {}) => mf.dispatchFetch(origin + path, { redirect: 'manual', ...init });
+const json = (body: unknown) => JSON.stringify(body);
 const login = (password = bindings.ADMIN_PASSWORD, challenge = 'valid-test-challenge') => call('/api/login', {
   method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
   body: json({ username: bindings.ADMIN_USERNAME, password, 'cf-turnstile-response': challenge }),
 });
-const signCookie = (secret, payload) => {
+const signCookie = (secret: string, payload: { iat: number; exp: number; nonce: string }) => {
   const body = Buffer.from(json(payload));
   return 'pih_session=' + body.toString('base64url') + '.' + createHmac('sha256', secret).update(body).digest('base64url');
 };
-const executeScript = async (db, sql) => {
+const executeScript = async (db: Database, sql: string) => {
   // Exported values are hex literals, so only actual statements contain ';'.
   const statements = sql.replace(/^\s*--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean);
   if (statements.length) await db.batch(statements.map((s) => db.prepare(s)));
@@ -135,7 +164,7 @@ try {
     await executeScript(db, await readFile(resolve(root, 'backend/migrations', migration), 'utf8'));
   }
   assert.equal(await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_files_created_at'").first(), null);
-  const imagePlan = (await db.prepare('EXPLAIN QUERY PLAN SELECT * FROM files WHERE r2_key=? OR thumbnail_r2_key=?').bind('i/example.png', 't/example.webp').all()).results;
+  const imagePlan = (await db.prepare('EXPLAIN QUERY PLAN SELECT * FROM files WHERE r2_key=? OR thumbnail_r2_key=?').bind('i/example.png', 't/example.webp').all<{ detail: string }>()).results;
   assert.ok(imagePlan.some(row => row.detail.includes('idx_files_thumbnail')), 'thumbnail lookup uses its index');
   assert.ok(!imagePlan.some(row => row.detail.includes('SCAN files')), 'image reads must not scan every file');
   const exportQuery = await readFile(resolve(root, 'backend/src/backup.sql'), 'utf8');
@@ -151,8 +180,10 @@ try {
   assert.equal((await login(bindings.ADMIN_PASSWORD, 'invalid')).status, 403);
   const signedIn = await login();
   assert.equal(signedIn.status, 200);
-  assert.match(signedIn.headers.get('set-cookie'), /HttpOnly; Secure; SameSite=Lax/);
-  const cookie = signedIn.headers.get('set-cookie').split(';')[0];
+  const setCookie = signedIn.headers.get('set-cookie');
+  assert.ok(setCookie);
+  assert.match(setCookie, /HttpOnly; Secure; SameSite=Lax/);
+  const cookie = setCookie.split(';')[0]!;
   const adminHeaders = { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' };
   const panel = await call('/', { headers: { Cookie: cookie } });
   assert.equal(panel.status, 200);
@@ -183,19 +214,19 @@ try {
   const burst = await Promise.all(Array.from({length:16}, () => attemptLogin()));
   assert.equal(burst.filter(r => r.status === 401).length, 8);
   assert.equal(burst.filter(r => r.status === 429).length, 8);
-  const counter = await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first();
-  assert.equal(counter.value.split(':')[0], '8');
+  const counter = await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first<string>('value');
+  assert.equal(counter?.split(':')[0], '8');
   await db.prepare('UPDATE kv_meta SET value=? WHERE key=?').bind('8:' + (Date.now() - 900001), loginKey).run();
   assert.equal((await attemptLogin(bindings.ADMIN_PASSWORD)).status, 200);
   assert.equal(await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first(), null);
   assert.equal((await attemptLogin('wrong-password','invalid')).status,403);
-  assert.equal((await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first()).value.split(':')[0], '1');
+  assert.equal((await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first<string>('value'))?.split(':')[0], '1');
   await db.prepare('DELETE FROM kv_meta WHERE key=?').bind(loginKey).run();
   console.log('✓ Atomic login limits, window expiry and successful-login reset');
 
   const tokenResponse = await call('/api/tokens', { method: 'POST', headers: adminHeaders, body: json({ name: "油猴 ' token\n\u0000" }) });
   assert.equal(tokenResponse.status, 200);
-  const token = (await tokenResponse.json()).data;
+  const token = (await responseBody<{ data: CreatedToken }>(tokenResponse)).data;
   const keyHeaders = { 'X-API-Key': token.token, 'Content-Type': 'application/json' };
   const sha = 'a'.repeat(64);
   for (const headers of [keyHeaders, { ...keyHeaders, Cookie: cookie }]) {
@@ -203,15 +234,17 @@ try {
     assert.equal(checked.status, 200); // no Origin and no login needed
     assert.equal(checked.headers.get('set-cookie'), null);
   }
-  const lastUsedAt = () => db.prepare('SELECT last_used_at FROM api_tokens WHERE id=?').bind(token.id).first('last_used_at');
-  assert.ok(await lastUsedAt() >= token.createdAt, 'first use records the token timestamp');
+  const lastUsedAt = () => db.prepare('SELECT last_used_at FROM api_tokens WHERE id=?').bind(token.id).first<number>('last_used_at');
+  const firstUsedAt = await lastUsedAt();
+  assert.ok(firstUsedAt !== null && firstUsedAt >= token.createdAt, 'first use records the token timestamp');
   const recentUse = Date.now() - 60_000;
   await db.prepare('UPDATE api_tokens SET last_used_at=? WHERE id=?').bind(recentUse, token.id).run();
   assert.equal((await call('/api/upload/check', { method:'POST', headers:keyHeaders, body:json({sha256:sha}) })).status, 200);
   assert.equal(await lastUsedAt(), recentUse, 'repeated use within an hour does not write a timestamp');
   await db.prepare('UPDATE api_tokens SET last_used_at=? WHERE id=?').bind(Date.now() - 3_600_001, token.id).run();
   assert.equal((await call('/api/upload/check', { method:'POST', headers:keyHeaders, body:json({sha256:sha}) })).status, 200);
-  assert.ok(await lastUsedAt() > recentUse, 'use after an hour refreshes the timestamp');
+  const refreshedUse = await lastUsedAt();
+  assert.ok(refreshedUse !== null && refreshedUse > recentUse, 'use after an hour refreshes the timestamp');
   for (const key of ['invalid', 'cph_' + 'x'.repeat(200)]) {
     assert.equal((await call('/api/files', { headers: { Cookie: cookie, 'X-API-Key': key } })).status, 401);
   }
@@ -219,7 +252,7 @@ try {
     ['GET', '/api/files'], ['GET', '/api/tokens'], ['POST', '/api/tokens'],
     ['DELETE', '/api/tokens/' + token.id], ['DELETE', '/api/files/anything'],
     ['GET', '/api/backup/latest'], ['GET', '/api/backup/status'], ['POST', '/api/backup/run'],
-  ]) {
+  ] as const) {
     for (const headers of [keyHeaders, { ...keyHeaders, Cookie: cookie }]) {
       assert.equal((await call(path, { method, headers })).status, 403, path);
     }
@@ -230,36 +263,41 @@ try {
   // Execute the shipped userscript with a clipboard event and intercepted GM
   // requests. This verifies its anonymous/key-only behavior independently of
   // the panel, including the multipart upload and Markdown clipboard result.
-  const handlers = new Map();
-  const requestedPaths = [];
-  const scriptWindow = { location: { host: 'external.test' } };
+  const handlers = new Map<string, (event: PasteEvent) => void>();
+  const requestedPaths: string[] = [];
+  interface ScriptWindow { location: { host: string }; top?: ScriptWindow; self?: ScriptWindow }
+  const scriptWindow: ScriptWindow = { location: { host: 'external.test' } };
   scriptWindow.top = scriptWindow.self = scriptWindow;
-  let copied;
-  let scriptFailure;
-  let overrideScriptRequest;
+  let copied: (value: string) => void = () => assert.fail('clipboard write before paste');
+  let scriptFailure: (error: Error) => void = error => { throw error; };
+  let overrideScriptRequest: ((details: ScriptRequest) => Promise<RuntimeResponse>) | undefined;
   const scriptDocument = {
-    readyState: 'complete', activeElement: null, querySelectorAll: () => [],
-    addEventListener: (name, handler) => handlers.set(name, handler),
-    execCommand: (command, _showUi, text) => {
+    readyState: 'complete', activeElement: null as ScriptElement | null, querySelectorAll: () => [],
+    addEventListener: (name: string, handler: (event: PasteEvent) => void) => handlers.set(name, handler),
+    execCommand: (command: string, _showUi: boolean, text: string) => {
       assert.equal(command, 'insertText');
+      assert.ok(scriptDocument.activeElement);
       scriptDocument.activeElement.inserted.push(text);
       return true;
     },
   };
   class ScriptElement {
     isContentEditable = false;
-    inserted = [];
+    inserted: string[] = [];
     focus() { scriptDocument.activeElement = this; }
   }
   class ScriptTextarea extends ScriptElement {
     inputEvents = 0;
-    constructor(value, start, end = start) {
+    value: string;
+    selectionStart = 0;
+    selectionEnd = 0;
+    constructor(value: string, start: number, end = start) {
       super();
       this.value = value;
       this.setSelectionRange(start, end);
     }
-    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
-    dispatchEvent(event) {
+    setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
+    dispatchEvent(event: Event) {
       assert.equal(event.type, 'input');
       assert.equal(event.bubbles, true);
       this.inputEvents++;
@@ -272,12 +310,12 @@ try {
   runInNewContext(source, {
     window: scriptWindow,
     document: scriptDocument,
-    navigator: { clipboard: { writeText: async (value) => copied(value) } },
+    navigator: { clipboard: { writeText: async (value: string) => copied(value) } },
     crypto: globalThis.crypto, URL, File, Blob, FormData, TextEncoder, Uint8Array, Event,
     HTMLElement: ScriptElement, HTMLTextAreaElement: ScriptTextarea, HTMLInputElement: ScriptInput,
     setTimeout, clearTimeout,
-    console: { error: (message) => scriptFailure(new Error(message)) },
-    GM_xmlhttpRequest: (details) => {
+    console: { error: (message: string) => scriptFailure(new Error(message)) },
+    GM_xmlhttpRequest: (details: ScriptRequest) => {
       void (async () => {
         assert.equal(details.anonymous, true);
         assert.equal(details.headers['X-API-Key'], token.token);
@@ -292,9 +330,9 @@ try {
   });
   assert.deepEqual([...handlers.keys()], ['paste']);
   const pasteImages = async (count = 1, expectedFailures = 0) => {
-    const copies = [];
+    const copies: string[] = [];
     let failures = 0;
-    const done = new Promise((resolveDone, rejectDone) => {
+    const done = new Promise<string[]>((resolveDone, rejectDone) => {
       const finish = () => { if (copies.length + failures === count) resolveDone(copies); };
       copied = value => { copies.push(value); finish(); };
       scriptFailure = error => {
@@ -302,19 +340,22 @@ try {
         else finish();
       };
     });
-    handlers.get('paste')({
+    const paste = handlers.get('paste');
+    assert.ok(paste);
+    paste({
       clipboardData: {
         files: Array.from({ length: count }, (_, i) => new File([png], `script-${i}.png`, { type: 'image/png' })),
         items: [],
       },
       preventDefault() {}, stopPropagation() {},
     });
-    let timer;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([done, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('userscript upload timed out')), 5000); })]);
+      return await Promise.race([done, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('userscript upload timed out')), 5000); })]);
     } finally { clearTimeout(timer); }
   };
   const [block] = await pasteImages();
+  assert.ok(block);
   assert.match(block, /^\n!\[粘贴图片\]\(https:\/\/imgflare.test\/i\/[^\n]+\)\n$/);
   assert.deepEqual(requestedPaths, ['/api/upload/check', '/api/upload']);
   const imageMarkdown = block.trim();
@@ -326,7 +367,7 @@ try {
     ['前\n\n后', 2, 2, `前\n${imageMarkdown}\n后`],
     ['前  后', 2, 2, `前 \n${imageMarkdown}\n 后`],
     ['前选中后', 1, 3, `前\n${imageMarkdown}\n后`],
-  ]) {
+  ] as const) {
     const editor = scriptDocument.activeElement = new ScriptTextarea(value, start, end);
     assert.deepEqual(await pasteImages(), [block]);
     assert.equal(editor.value, expected);
@@ -357,15 +398,17 @@ try {
     method: 'POST', headers: { 'X-API-Key': token.token, 'X-File-SHA256': imageHash }, body: form,
   });
   assert.equal(uploaded.status, 200, await uploaded.clone().text());
-  const file = (await uploaded.json()).file;
+  const file = (await responseBody<UploadResult>(uploaded)).file;
   for (const prefix of ['/api', '//api', '///api']) {
     const largeForm = new FormData();
     largeForm.append('file', new Blob([png], {type:'image/png'}), 'thumbnail.png');
     largeForm.append('padding', 'x'.repeat(400*1024));
     const encoded = new Response(largeForm);
     const bytes = await encoded.arrayBuffer();
+    const contentType = encoded.headers.get('content-type');
+    assert.ok(contentType);
     const oversized = await call(prefix + '/files/' + file.id + '/thumbnail', {
-      method:'POST', headers:{Origin:origin,Cookie:cookie,'Content-Type':encoded.headers.get('content-type')}, body:bytes,
+      method:'POST', headers:{Origin:origin,Cookie:cookie,'Content-Type':contentType}, body:bytes,
     });
     assert.equal(oversized.status, 413, 'all leading-slash variants enforce the body limit');
   }
@@ -374,7 +417,10 @@ try {
     if (new URL(details.url).pathname.endsWith('/check')) {
       return Response.json({success:true,exists:false});
     }
-    const name = details.data.get('file').name;
+    assert.ok(details.data instanceof FormData);
+    const image = details.data.get('file');
+    assert.ok(image && typeof image !== 'string');
+    const name = image.name;
     const index = Number(name.match(/script-(\d+)/)?.[1]);
     assert.ok(Number.isInteger(index));
     await new Promise(resolve => setTimeout(resolve, index === 0 ? 60 : index === 1 ? 30 : 0));
@@ -387,7 +433,10 @@ try {
     if (new URL(details.url).pathname.endsWith('/check')) {
       return Response.json({success:true,exists:false});
     }
-    const name = details.data.get('file').name;
+    assert.ok(details.data instanceof FormData);
+    const image = details.data.get('file');
+    assert.ok(image && typeof image !== 'string');
+    const name = image.name;
     const index = Number(name.match(/script-(\d+)/)?.[1]);
     assert.ok(Number.isInteger(index));
     if (index === 0) {
@@ -411,7 +460,7 @@ try {
   await assert.rejects(pasteImages(), /invalid_response/);
   overrideScriptRequest = undefined;
   const duplicate = await call('/api/upload/check', { method: 'POST', headers: keyHeaders, body: json({ sha256: imageHash }) });
-  assert.equal((await duplicate.json()).exists, true);
+  assert.equal((await responseBody<DuplicateCheckResult>(duplicate)).exists, true);
   const publicImage = await call(new URL(file.url).pathname);
   assert.equal(publicImage.status, 200);
   assert.deepEqual(Buffer.from(await publicImage.arrayBuffer()), png);
@@ -438,7 +487,7 @@ try {
     method:'POST', headers:{ Cookie:cookie, Origin:origin }, body:thumbnailForm,
   });
   assert.equal(thumb.status, 200, await thumb.clone().text());
-  file.thumbnailUrl = (await thumb.json()).data.thumbnailUrl;
+  file.thumbnailUrl = (await responseBody<{ data: { thumbnailUrl: string } }>(thumb)).data.thumbnailUrl;
   assert.match(file.thumbnailUrl, /\/t\//);
   assert.deepEqual(Buffer.from(await (await call(new URL(file.thumbnailUrl).pathname)).arrayBuffer()),png);
 
@@ -450,14 +499,14 @@ try {
     await db.prepare('INSERT INTO files(id,sha256,r2_key,original_name,content_type,size,created_at) VALUES (?,?,?,?,?,?,?)')
       .bind(id,id,'i/'+id+'.png','cursor-test.png','image/png',1,tieTime).run();
   }
-  const page1 = (await (await call('/api/files?q=cursor-test&limit=2', {headers:adminHeaders})).json()).data;
+  const page1 = (await responseBody<{ data: FileListResponse }>(await call('/api/files?q=cursor-test&limit=2', {headers:adminHeaders}))).data;
   assert.deepEqual(page1.files.map(f=>f.id),['cursor-c','cursor-b']);
   assert.ok(!('offset' in page1));
   assert.equal((await call('/api/files?offset=1', {headers:adminHeaders})).status,400);
   await db.prepare('INSERT INTO files(id,sha256,r2_key,original_name,content_type,size,created_at) VALUES (?,?,?,?,?,?,?)')
     .bind('cursor-new','cursor-new','i/cursor-new.png','cursor-test.png','image/png',1,Date.now()+20000).run();
   inserted.push('cursor-new');
-  const page2 = (await (await call('/api/files?q=cursor-test&limit=2&cursor='+encodeURIComponent(page1.nextCursor), {headers:adminHeaders})).json()).data;
+  const page2 = (await responseBody<{ data: FileListResponse }>(await call('/api/files?q=cursor-test&limit=2&cursor='+encodeURIComponent(page1.nextCursor!), {headers:adminHeaders}))).data;
   assert.deepEqual(page2.files.map(f=>f.id),['cursor-a']);
   assert.equal(page2.nextCursor,null);
   assert.equal((await call('/api/files?cursor=invalid', {headers:adminHeaders})).status,400);
@@ -470,13 +519,13 @@ try {
   failedForm.append('file',new Blob([failedBytes]),'failure.png');
   rejectDelete = true;
   assert.equal((await call('/api/upload', {method:'POST',headers:{'X-API-Key':token.token,'X-File-SHA256':createHash('sha256').update(failedBytes).digest('hex')},body:failedForm})).status,500);
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first()).n,1);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first<number>('n'),1);
   await db.prepare('DROP TRIGGER fail_upload').run();
   rejectDelete = false;
   await db.prepare('UPDATE cleanup_jobs SET not_before=0').run();
   await (await mf.getWorker()).scheduled({cron:'*/15 * * * *'});
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first()).n,0);
-  assert.ok([...objects.keys()].every(key=>!objects.get(key).bytes.equals(failedBytes)));
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first<number>('n'),0);
+  assert.ok([...objects.values()].every(object=>!object.bytes.equals(failedBytes)));
 
   // Exercise the 50 MiB cap with the built Wasm, including checksum verification.
   const large = Buffer.alloc(50*1024*1024);
@@ -485,18 +534,18 @@ try {
   largeForm.append('file',new Blob([large]),'large.png');
   const largeUpload = await call('/api/upload',{method:'POST',headers:{'X-API-Key':token.token,'X-File-SHA256':createHash('sha256').update(large).digest('hex')},body:largeForm});
   assert.equal(largeUpload.status,200,await largeUpload.clone().text());
-  const largeId = (await largeUpload.json()).file.id;
+  const largeId = (await responseBody<UploadResult>(largeUpload)).file.id;
   assert.equal((await call('/api/files/'+largeId,{method:'DELETE',headers:adminHeaders})).status,204);
   console.log('✓ Upload/dedup, 50 MiB streaming, thumbnails, cursors, HTTP caching and recoverable upload failure');
 
   await db.prepare('INSERT INTO kv_meta(key,value) VALUES (?,?)').bind("quote'\nkey", "中文\u0000value'\n").run();
-  const beforeSnapshot = new Map();
+  const beforeSnapshot = new Map<string, Record<string, unknown>[]>();
   for (const table of ['files','api_tokens','kv_meta','cleanup_jobs','backup_snapshots']) {
     beforeSnapshot.set(table,(await db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()).results);
   }
   const backup = await call('/api/backup/run', { method: 'POST', headers: adminHeaders });
   assert.equal(backup.status, 200, await backup.clone().text());
-  const report = (await backup.json()).data;
+  const report = (await responseBody<{ data: { sha256: string } }>(backup)).data;
   const downloaded = await call('/api/backup/latest', { headers: adminHeaders });
   assert.equal(downloaded.status, 200);
   const sql = await downloaded.text();
@@ -511,12 +560,12 @@ try {
     assert.deepEqual((await restored.prepare(`PRAGMA table_info(${table})`).all()).results,(await db.prepare(`PRAGMA table_info(${table})`).all()).results,table+' columns');
   }
   // Snapshot export precedes registration of this very backup.
-  assert.equal((await restored.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first()).n,0);
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first()).n,1);
+  assert.equal(await restored.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first<number>('n'),0);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first<number>('n'),1);
   const migrated = (await db.prepare("SELECT type,name,tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf%' AND name NOT LIKE 'd1_%' ORDER BY type,name").all()).results;
   const restoredSchema = (await restored.prepare("SELECT type,name,tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf%' AND name NOT LIKE 'd1_%' ORDER BY type,name").all()).results;
   assert.deepEqual(restoredSchema,migrated,'backup schema matches migrations');
-  assert.equal((await restored.prepare('SELECT COUNT(*) AS n FROM maintenance_locks').first()).n, 0, 'running locks are not restored');
+  assert.equal(await restored.prepare('SELECT COUNT(*) AS n FROM maintenance_locks').first<number>('n'), 0, 'running locks are not restored');
   assert.deepEqual((await restored.prepare('PRAGMA table_info(maintenance_locks)').all()).results,
     (await db.prepare('PRAGMA table_info(maintenance_locks)').all()).results);
   assert.deepEqual((await restored.prepare('SELECT name FROM d1_migrations ORDER BY name').all()).results.map(row=>row.name),
@@ -526,13 +575,13 @@ try {
     const result = await db.prepare(exportQuery).bind(...limits).all();
     assert.deepEqual(result.results, [{ statement: null }]);
   }
-  const beforeFailure = objects.get('/imgflare-test/back/latest.sql').bytes;
+  const beforeFailure = storedObject('/imgflare-test/back/latest.sql').bytes;
   rejectBackup = true;
   assert.equal((await call('/api/backup/run', { method: 'POST', headers: adminHeaders })).status, 500);
-  assert.deepEqual(objects.get('/imgflare-test/back/latest.sql').bytes, beforeFailure);
+  assert.deepEqual(storedObject('/imgflare-test/back/latest.sql').bytes, beforeFailure);
   assert.ok([...objects.keys()].every((key) => !key.includes('/.tmp/')));
   rejectBackup = false;
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM maintenance_locks').first()).n, 0, 'failed backup releases its lease');
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM maintenance_locks').first<number>('n'), 0, 'failed backup releases its lease');
 
   // Separate Worker instances share the lease, including during R2 requests.
   const peer = await mf.getWorker('imgflare-peer');
@@ -544,11 +593,11 @@ try {
   });
   const datedKey = 'back/' + new Date().toISOString().slice(0, 10) + '.sql';
   const datedPath = '/imgflare-test/' + datedKey;
-  const runHeldBackup = async (hook, check, expectedStatus = 200) => {
-    const entered = Promise.withResolvers();
-    const release = Promise.withResolvers();
+  const runHeldBackup = async (hook: 'before' | 'after', check: () => Promise<void>, expectedStatus = 200) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     let held = false;
-    const intercept = async key => {
+    const intercept = async (key: string) => {
       if (key === datedPath && !held) {
         held = true;
         entered.resolve();
@@ -569,7 +618,7 @@ try {
       beforePut = afterPut = async () => {};
       const response = await pending;
       assert.equal(response.status, expectedStatus, await response.clone().text());
-      if (expectedStatus === 429) assert.equal((await response.json()).error, 'backup_lock_lost');
+      if (expectedStatus === 429) assert.equal((await responseBody<{ error: string }>(response)).error, 'backup_lock_lost');
     }
   };
   await db.prepare("INSERT INTO kv_meta(key,value) VALUES ('race-marker','older')").run();
@@ -577,33 +626,33 @@ try {
     await db.prepare("UPDATE kv_meta SET value='newer' WHERE key='race-marker'").run();
     const busy = await peerBackup();
     assert.equal(busy.status, 429);
-    assert.equal((await busy.json()).error, 'backup_busy');
+    assert.equal((await responseBody<{ error: string }>(busy)).error, 'backup_busy');
   });
   assert.equal((await peerBackup()).status, 200, 'a subsequent backup can publish newer data');
   const newerValue = Buffer.from('newer').toString('hex').toUpperCase();
-  assert.ok(objects.get('/imgflare-test/back/latest.sql').bytes.toString().includes(newerValue));
-  assert.deepEqual(objects.get(datedPath).bytes, objects.get('/imgflare-test/back/latest.sql').bytes);
+  assert.ok(storedObject('/imgflare-test/back/latest.sql').bytes.toString().includes(newerValue));
+  assert.deepEqual(storedObject(datedPath).bytes, storedObject('/imgflare-test/back/latest.sql').bytes);
   await db.prepare("DELETE FROM kv_meta WHERE key='race-marker'").run();
 
   // A retry must renew an old cleanup job before writing the same dated key.
   await db.prepare('DELETE FROM backup_snapshots WHERE r2_key=?').bind(datedKey).run();
   await db.prepare('INSERT INTO cleanup_jobs(r2_key,not_before,created_at) VALUES (?,0,0)').bind(datedKey).run();
   await runHeldBackup('after', async () => {
-    const job = await db.prepare('SELECT not_before FROM cleanup_jobs WHERE r2_key=?').bind(datedKey).first();
-    assert.ok(job.not_before > Date.now(), 'retry refreshes cleanup grace');
+    const notBefore = await db.prepare('SELECT not_before FROM cleanup_jobs WHERE r2_key=?').bind(datedKey).first<number>('not_before');
+    assert.ok(notBefore !== null && notBefore > Date.now(), 'retry refreshes cleanup grace');
     // Simulate an already selected/expired job; the shared lease still protects it.
     await db.prepare('UPDATE cleanup_jobs SET not_before=0 WHERE r2_key=?').bind(datedKey).run();
     await peer.scheduled({ cron: '*/15 * * * *' });
     assert.ok(objects.has(datedPath), 'cleanup cannot delete an in-flight snapshot');
   });
   assert.ok(objects.has(datedPath));
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs WHERE r2_key=?').bind(datedKey).first()).n, 0);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs WHERE r2_key=?').bind(datedKey).first<number>('n'), 0);
 
   // Cleanup must also hold the lease throughout a slow DELETE, not just query it.
   await db.prepare('DELETE FROM backup_snapshots WHERE r2_key=?').bind(datedKey).run();
   await db.prepare('INSERT INTO cleanup_jobs(r2_key,not_before,created_at) VALUES (?,0,0)').bind(datedKey).run();
-  const deleting = Promise.withResolvers();
-  const finishDelete = Promise.withResolvers();
+  const deleting = Promise.withResolvers<void>();
+  const finishDelete = Promise.withResolvers<void>();
   beforeDelete = async key => {
     if (key === datedPath) { deleting.resolve(); await finishDelete.promise; }
   };
@@ -621,13 +670,13 @@ try {
   assert.equal((await runBackup()).status, 200);
 
   // Losing a lease stops publication and cannot release a successor's lease.
-  const beforeLeaseLoss = objects.get('/imgflare-test/back/latest.sql').bytes;
+  const beforeLeaseLoss = storedObject('/imgflare-test/back/latest.sql').bytes;
   await runHeldBackup('after', async () => {
     await db.prepare("UPDATE maintenance_locks SET owner='replacement-worker',expires_at=? WHERE name='backup'")
       .bind(Date.now() + 900000).run();
   }, 429);
-  assert.deepEqual(objects.get('/imgflare-test/back/latest.sql').bytes, beforeLeaseLoss);
-  assert.equal((await db.prepare("SELECT owner FROM maintenance_locks WHERE name='backup'").first()).owner, 'replacement-worker');
+  assert.deepEqual(storedObject('/imgflare-test/back/latest.sql').bytes, beforeLeaseLoss);
+  assert.equal(await db.prepare("SELECT owner FROM maintenance_locks WHERE name='backup'").first<string>('owner'), 'replacement-worker');
   // A terminated Worker leaves a lease that a later invocation can reclaim.
   await db.prepare("UPDATE maintenance_locks SET expires_at=0 WHERE name='backup'").run();
   assert.equal((await runBackup()).status, 200);
@@ -643,7 +692,7 @@ try {
   // Timestamps are relative to now, because pruning is by age, not by count.
   const day = 86_400_000;
   const nowMs = Date.now();
-  const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const dateOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
   // Four days old and beyond: past the window, so these must disappear.
   const expiredKeys = [];
   for (let n = 4; n <= 6; n++) {
@@ -674,7 +723,7 @@ try {
   // Filenames carry the date, so a same-day rerun overwrites instead of piling up.
   assert.ok(objects.has('/imgflare-test/back/' + dateOf(nowMs) + '.sql'), 'the snapshot key is derived from the current date');
   assert.equal(
-    (await db.prepare('SELECT COUNT(*) AS n FROM backup_snapshots WHERE r2_key=?').bind('back/' + dateOf(nowMs) + '.sql').first()).n,
+    await db.prepare('SELECT COUNT(*) AS n FROM backup_snapshots WHERE r2_key=?').bind('back/' + dateOf(nowMs) + '.sql').first<number>('n'),
     1, 'one snapshot per day, even after a second run',
   );
   assert.ok(![...objects.keys()].some(key => key.includes('/back/history/')), 'no history directory is written');
@@ -688,17 +737,17 @@ try {
   assert.equal((await call('/api/files/'+file.id,{method:'DELETE',headers:adminHeaders})).status,204);
   assert.equal((await call(imagePath)).status,404,'D1 gate prevents a stale cache hit');
   assert.equal((await call(new URL(file.thumbnailUrl).pathname)).status,404);
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first()).n,2);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first<number>('n'),2);
   const writesBeforeCleanup=backupWrites;
   rejectDelete=false;
   await worker.scheduled({cron:'*/15 * * * *'});
   assert.equal(backupWrites,writesBeforeCleanup,'cleanup cron must not create a backup');
-  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first()).n,0);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM cleanup_jobs').first<number>('n'),0);
   assert.ok(!objects.has('/imgflare-test'+imagePath));
   console.log('✓ Full schema restore, backup retention, Cron retries and deletion cache invalidation');
 
   assert.equal((await call('/api/tokens/' + token.id, { method: 'DELETE', headers: adminHeaders })).status, 204);
-  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM kv_meta WHERE key GLOB 'token_touch:*'").first()).n, 0);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM kv_meta WHERE key GLOB 'token_touch:*'").first<number>('n'), 0);
   assert.equal((await call('/api/upload/check', { method: 'POST', headers: keyHeaders, body: json({ sha256: imageHash }) })).status, 401);
   await mf.setOptions(runtimeOptions({ ...bindings, SESSION_SECRET: randomBytes(32).toString('hex') }));
   assert.equal((await call('/api/files', { headers: adminHeaders })).status, 401);

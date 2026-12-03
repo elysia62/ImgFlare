@@ -1,7 +1,13 @@
 /** Coalesce bursts and serialize rebuilds, including changes during a build. */
-export function rebuildQueue(rebuild, onError = console.error, delay = 150) {
-  const pending = new Set();
-  let timer;
+export type Change = 'assets' | 'worker' | 'migrations';
+
+export function rebuildQueue(
+  rebuild: (changes: ReadonlySet<Change>) => Promise<void>,
+  onError: (error: unknown) => void = console.error,
+  delay = 150,
+) {
+  const pending = new Set<Change>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let stopped = false;
   async function drain() {
@@ -15,7 +21,7 @@ export function rebuildQueue(rebuild, onError = console.error, delay = 150) {
     running = false;
   }
   return {
-    change(kind) {
+    change(kind: Change) {
       if (stopped) return;
       pending.add(kind);
       clearTimeout(timer);

@@ -4,11 +4,11 @@ const THUMBNAIL_LIMIT = 256 * 1024 + 64 * 1024;
 // Bound multipart buffers in each isolate. Queued request bodies remain unread.
 // This is a memory guard, not persistent application state.
 let active = false;
-const waiting = [];
+const waiting: Array<() => void> = [];
 async function acquire() {
   if (!active) { active = true; return true; }
   if (waiting.length >= 3) return false;
-  await new Promise(resolve => waiting.push(resolve));
+  await new Promise<void>(resolve => waiting.push(resolve));
   return true;
 }
 function release() {
@@ -20,7 +20,10 @@ const tooLarge = () => Response.json({ success: false, error: "file_too_large" }
   status: 413, headers: { "Cache-Control": "no-store" },
 });
 
-export async function fetchWithLimit(request, run) {
+export async function fetchWithLimit(
+  request: Request,
+  run: (request: Request) => Response | Promise<Response>,
+): Promise<Response> {
   // Match the Rust router, which strips all leading slashes.
   const path = '/' + new URL(request.url).pathname.replace(/^\/+/, '');
   const limit = path === "/api/upload" ? UPLOAD_LIMIT
@@ -34,7 +37,7 @@ export async function fetchWithLimit(request, run) {
   });
   let received = 0;
   let exceeded = false;
-  const body = request.body.pipeThrough(new TransformStream({
+  const body = request.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       received += chunk.byteLength;
       if (received > limit) {
@@ -44,7 +47,9 @@ export async function fetchWithLimit(request, run) {
     },
   }));
   try {
-    const response = await run(new Request(request, { body, duplex: "half" }));
+    // Node requires duplex for streamed request bodies; Workers accepts it too.
+    const init: RequestInit & { duplex: "half" } = { body, duplex: "half" };
+    const response = await run(new Request(request, init));
     return exceeded ? tooLarge() : response;
   } catch (error) {
     if (exceeded) return tooLarge();

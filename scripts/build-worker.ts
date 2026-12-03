@@ -9,9 +9,9 @@ const STAGING = `${ROOT}/.cache/worker`;
 const OUT_DIR = `${ROOT}/dist/worker`;
 const TOOLS = `${ROOT}/.cache/tools`;
 
-const log = (msg) => console.log(`[build:worker] ${msg}`);
+const log = (msg: string) => console.log(`[build:worker] ${msg}`);
 
-function fail(msg, hint) {
+function fail(msg: string, hint?: string): never {
   console.error(`\n[build:worker] ${msg}`);
   if (hint) console.error(`[build:worker] ${hint}`);
   process.exit(1);
@@ -49,7 +49,7 @@ function pinnedWasmBindgenVersion() {
 
 function wasmBindgenTarget() {
   const key = `${process.platform}-${process.arch}`;
-  const table = {
+  const table: Record<string, string> = {
     "linux-x64": "x86_64-unknown-linux-musl",
     "linux-arm64": "aarch64-unknown-linux-musl",
     "darwin-x64": "x86_64-apple-darwin",
@@ -98,7 +98,7 @@ async function resolveWasmBindgen() {
   return bin;
 }
 
-function run(cmd, args) {
+function run(cmd: string, args: string[]) {
   const r = spawnSync(cmd, args, { cwd: ROOT, stdio: "inherit" });
   if (r.error) fail(`failed to run ${cmd}: ${r.error.message}`);
   if (r.status !== 0) fail(`${cmd} ${args.join(" ")} exited with ${r.status}`);
@@ -109,7 +109,7 @@ function cargoBuild() {
   run("cargo", ["build", "--locked", "--release", "--target", "wasm32-unknown-unknown"]);
 }
 
-function runWasmBindgen(bin) {
+function runWasmBindgen(bin: string) {
   log("running wasm-bindgen…");
   rmSync(STAGING, { recursive: true, force: true });
   mkdirSync(STAGING, { recursive: true });
@@ -121,7 +121,11 @@ function runWasmBindgen(bin) {
   if (metadata.error || metadata.status !== 0) {
     fail(`could not resolve Cargo output directory: ${metadata.error?.message ?? metadata.stderr}`);
   }
-  const targetDir = JSON.parse(metadata.stdout).target_directory;
+  const output: unknown = JSON.parse(metadata.stdout);
+  if (!output || typeof output !== "object" || !("target_directory" in output) || typeof output.target_directory !== "string") {
+    fail("cargo metadata did not return a target directory");
+  }
+  const targetDir = output.target_directory;
   const wasm = `${targetDir}/wasm32-unknown-unknown/release/imgflare.wasm`;
   if (!existsSync(wasm)) fail(`expected ${wasm} to exist after cargo build`);
 
@@ -129,15 +133,15 @@ function runWasmBindgen(bin) {
 }
 
 function writeShim() {
-  writeFileSync(`${STAGING}/worker-shim.mjs`, readFileSync(`${ROOT}/backend/entry.mjs`));
-  writeFileSync(`${STAGING}/request-limits.mjs`, readFileSync(`${ROOT}/backend/request-limits.mjs`));
+  writeFileSync(`${STAGING}/worker-shim.ts`, readFileSync(`${ROOT}/backend/entry.ts`));
+  writeFileSync(`${STAGING}/request-limits.ts`, readFileSync(`${ROOT}/backend/request-limits.ts`));
 }
 
 async function bundle() {
   rmSync(OUT_DIR, { recursive: true, force: true });
   mkdirSync(OUT_DIR, { recursive: true });
   await build({
-    entryPoints: [`${STAGING}/worker-shim.mjs`],
+    entryPoints: [`${STAGING}/worker-shim.ts`],
     bundle: true,
     format: "esm",
     target: "es2022",

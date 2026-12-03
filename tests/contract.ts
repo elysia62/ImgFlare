@@ -5,14 +5,14 @@ import path from "node:path";
 import process from "node:process";
 
 if (typeof Bun === "undefined") {
-  throw new Error("This script requires Bun. Run: bun run tests/contract.mjs");
+  throw new Error("This script requires Bun. Run: bun run tests/contract.ts");
 }
 
 const ROOT = path.resolve(import.meta.dir, "..");
 
 // The pairs that must agree. Left = Rust struct, right = TS interface.
 
-const PAIRS = [
+const PAIRS: Array<{ rust: [string, string]; ts: [string]; note: string }> = [
   { rust: ["backend/src/upload.rs", "FileInfo"], ts: ["FileInfo"], note: "GET /api/files, POST /api/upload" },
   { rust: ["backend/src/files.rs", "ListResponse"], ts: ["FileListResponse"], note: "GET /api/files" },
   { rust: ["backend/src/tokens.rs", "TokenInfo"], ts: ["ApiToken"], note: "GET /api/tokens" },
@@ -20,14 +20,14 @@ const PAIRS = [
   { rust: ["backend/src/upload.rs", "CheckResponse"], ts: ["DuplicateCheckResult"], note: "POST /api/upload/check" },
 ];
 
-const toCamel = (s) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+const toCamel = (s: string) => s.replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase());
 
 /**
  * Extract the fields of a Rust struct.
  * Only structs that derive Serialize are considered; `rename_all` is honoured
  * because it changes the wire format.
  */
-async function rustFields(file, structName) {
+async function rustFields(file: string, structName: string) {
   const src = await Bun.file(path.join(ROOT, file)).text();
 
   // Capture the attribute block plus the struct body.
@@ -36,16 +36,16 @@ async function rustFields(file, structName) {
     "m",
   );
   const m = src.match(re);
-  if (!m) throw new Error(`struct ${structName} not found in ${file}`);
+  if (!m?.groups) throw new Error(`struct ${structName} not found in ${file}`);
 
-  const camel = /rename_all\s*=\s*"camelCase"/.test(m.groups.attrs);
-  const fields = [...m.groups.body.matchAll(/pub\s+(\w+)\s*:/g)].map((x) => x[1]);
+  const camel = /rename_all\s*=\s*"camelCase"/.test(m.groups.attrs!);
+  const fields = [...m.groups.body!.matchAll(/pub\s+(\w+)\s*:/g)].map((x) => x[1]!);
 
   return { fields: new Set(fields.map((f) => (camel ? toCamel(f) : f))), camel };
 }
 
 /** Extract the property names of a TypeScript interface. */
-async function tsFields(interfaceName) {
+async function tsFields(interfaceName: string) {
   const glob = new Bun.Glob("web/shared/**/*.ts");
   for await (const file of glob.scan(ROOT)) {
     const src = await Bun.file(path.join(ROOT, file)).text();
@@ -54,8 +54,8 @@ async function tsFields(interfaceName) {
       "m",
     );
     const m = src.match(re);
-    if (!m) continue;
-    const fields = [...m.groups.body.matchAll(/(?:^|\n)\s*(\w+)\??\s*:/g)].map((x) => x[1]);
+    if (!m?.groups) continue;
+    const fields = [...m.groups.body!.matchAll(/(?:^|\n)\s*(\w+)\??\s*:/g)].map((x) => x[1]!);
     return { fields: new Set(fields), file };
   }
   throw new Error(`interface ${interfaceName} not found under web/shared`);
@@ -108,8 +108,8 @@ console.log("契约检查通过：所有客户端字段一一对应");
 console.log("\n静态安全不变量\n");
 
 /** Collect files under a directory that match an extension list. */
-async function collect(dir, exts) {
-  const out = [];
+async function collect(dir: string, exts: string[]) {
+  const out: string[] = [];
   const glob = new Bun.Glob("**/*");
   for await (const rel of glob.scan(path.join(ROOT, dir))) {
     if (exts.some((e) => rel.endsWith(e))) out.push(path.join(ROOT, dir, rel));
@@ -147,12 +147,12 @@ const INVARIANTS = [
 let violations = 0;
 
 for (const inv of INVARIANTS) {
-  const hits = [];
+  const hits: string[] = [];
   for (const dir of inv.dirs) {
     for (const file of await collect(dir, inv.exts)) {
       const text = await Bun.file(file).text();
       text.split("\n").forEach((line, i) => {
-        const code = line.split("//")[0];
+        const code = line.split("//")[0]!;
         if (inv.pattern.test(code)) {
           hits.push(`${path.relative(ROOT, file)}:${i + 1}`);
         }
