@@ -9,9 +9,12 @@ export async function sha256Hex(blob: Blob): Promise<string> {
 }
 
 export function renamePastedImage(file: File): File {
-  if (file.name !== 'blob' && !PASTED_IMAGE_NAME.test(file.name)) return file;
-  const type = file.type.split('/')[1] || 'png';
+  if (file.name && file.name !== 'blob' && !PASTED_IMAGE_NAME.test(file.name)) return file;
+  const mime = (file.type.split(';')[0] ?? '').trim().toLowerCase();
+  const type = mime.split('/')[1] || 'png';
   const ext = ({ jpeg: 'jpg', 'svg+xml': 'svg', 'x-icon': 'ico', 'vnd.microsoft.icon': 'ico' } as Record<string, string>)[type] ?? type;
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
-  return new File([file], `pasted-${stamp}.${ext}`, { type: file.type });
+  const iso = new Date().toISOString();
+  const stamp = iso.replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
+  const ms = iso.slice(20, 23);
+  return new File([file], `pasted-${stamp}-${ms}.${ext}`, { type: file.type });
 }

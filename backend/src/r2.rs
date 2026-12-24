@@ -85,7 +85,7 @@ impl R2 {
         for (name, value) in opts.metadata {
             extra.push((
                 format!("x-amz-meta-{}", name.to_ascii_lowercase()),
-                header_safe(&value),
+                header_safe(&value, MAX_META_VALUE_BYTES),
             ));
         }
 
@@ -226,14 +226,7 @@ impl R2 {
         init.with_body(body);
 
         let request = Request::new_with_init(&url, &init)?;
-        use worker::wasm_bindgen::JsCast;
-        let constructor =
-            worker::js_sys::Reflect::get(&worker::js_sys::global(), &"AbortSignal".into())?;
-        let timeout: worker::js_sys::Function =
-            worker::js_sys::Reflect::get(&constructor, &"timeout".into())?.dyn_into()?;
-        let signal: worker::web_sys::AbortSignal =
-            timeout.call1(&constructor, &60_000.into())?.dyn_into()?;
-        let signal = worker::AbortSignal::from(signal);
+        let signal = crate::utils::timeout_signal(60_000)?;
         let result = Fetch::Request(request)
             .send_with_signal(&signal)
             .await
@@ -261,15 +254,39 @@ async fn ensure_success(resp: &mut Response, op: &str) -> ApiResult<()> {
     )))
 }
 
-/// Header values must be ASCII. Percent-encode everything else.
-fn header_safe(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+/// Cap each `x-amz-meta-*` value so total custom metadata stays well below S3/R2's 2 KiB limit.
+const MAX_META_VALUE_BYTES: usize = 512;
+
+/// Header values must be ASCII. Percent-encode everything else without exceeding `max_bytes`.
+fn header_safe(value: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(value.len().min(max_bytes));
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            if out.len() + 1 > max_bytes {
+                break;
+            }
             out.push(byte as char);
         } else {
+            if out.len() + 3 > max_bytes {
+                break;
+            }
             out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_META_VALUE_BYTES, header_safe};
+
+    #[test]
+    fn header_safe_bounds_encoded_unicode_metadata() {
+        let long_cjk = "图".repeat(255);
+        let encoded = header_safe(&long_cjk, MAX_META_VALUE_BYTES);
+        assert!(encoded.len() <= MAX_META_VALUE_BYTES);
+        assert!(encoded.is_ascii());
+        // Must never cut mid-%XX escape sequence.
+        assert_eq!(encoded.len() % 3, 0);
+    }
 }

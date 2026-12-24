@@ -1,5 +1,6 @@
 import { build, context } from "esbuild";
 import type { BuildOptions } from "esbuild";
+import { createHash } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -13,7 +14,17 @@ async function buildFrontend() {
   await mkdir(dist, { recursive: true });
   await Promise.all(staticFiles.map((file) => Bun.write(`${dist}/${file}`, Bun.file(`${root}/web/frontend/${file}`))));
 
-  const options: BuildOptions = {
+  const themeOptions: BuildOptions = {
+    absWorkingDir: root,
+    entryPoints: [`${root}/web/frontend/src/theme-init.ts`],
+    bundle: true,
+    format: "iife",
+    target: "es2020",
+    outfile: `${dist}/theme-init.js`,
+    minify: !isWatch,
+    logLevel: "info",
+  };
+  const mainOptions: BuildOptions = {
     absWorkingDir: root,
     entryPoints: [`${root}/web/frontend/src/main.ts`],
     bundle: true,
@@ -25,11 +36,28 @@ async function buildFrontend() {
     logLevel: "info",
   };
   if (isWatch) {
-    const ctx = await context(options);
-    await ctx.watch();
+    const [mainCtx, themeCtx] = await Promise.all([context(mainOptions), context(themeOptions)]);
+    await Promise.all([mainCtx.watch(), themeCtx.watch()]);
   } else {
-    await build(options);
+    await Promise.all([build(mainOptions), build(themeOptions)]);
+    await versionAssets(dist);
     await verifyLocalReferences(dist);
+  }
+}
+
+async function versionAssets(dist: string) {
+  const versioned = ["styles.css", "theme-init.js", "main.js"];
+  const hashes = new Map<string, string>();
+  for (const file of versioned) {
+    const bytes = new Uint8Array(await Bun.file(`${dist}/${file}`).arrayBuffer());
+    hashes.set(`/${file}`, createHash("sha256").update(bytes).digest("hex").slice(0, 8));
+  }
+  for (const page of staticFiles.filter((file) => file.endsWith(".html"))) {
+    let html = await Bun.file(`${dist}/${page}`).text();
+    for (const [assetPath, hash] of hashes) {
+      html = html.replaceAll(`"${assetPath}"`, `"${assetPath}?v=${hash}"`);
+    }
+    await Bun.write(`${dist}/${page}`, html);
   }
 }
 

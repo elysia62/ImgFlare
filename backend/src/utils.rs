@@ -4,11 +4,12 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use worker::Date;
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Length of a public image id. 32 characters from 62 symbols.
-pub const PUBLIC_ID_LEN: usize = 32;
+const PUBLIC_ID_LEN: usize = 32;
 
 /// Lowercase hex encoding.
 pub fn to_hex(bytes: &[u8]) -> String {
@@ -34,7 +35,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Is this exactly 64 lowercase/uppercase hex characters?
-pub fn is_valid_sha256(s: &str) -> bool {
+fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -61,7 +62,7 @@ pub fn parse_public_image(name: &str) -> Option<(String, String)> {
     Some((id.to_string(), ext.to_ascii_lowercase()))
 }
 
-pub fn is_public_id(id: &str) -> bool {
+fn is_public_id(id: &str) -> bool {
     id.len() == PUBLIC_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -180,19 +181,58 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// Compare two byte slices without short-circuiting on the first differing byte.
+/// Verify an HMAC-SHA256 tag in constant time via the `hmac` crate (`subtle`).
+pub fn hmac_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any size");
+    mac.update(message);
+    mac.verify_slice(signature).is_ok()
+}
+
+/// Compare two secret byte slices in constant time without leaking length.
 ///
-/// Used for password and signature checks so that timing does not leak how many
-/// leading bytes matched.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Both inputs are MAC'd under a fresh ephemeral key and compared with
+/// `hmac::Mac::verify_slice`, preventing length leaks and compiler short-circuits.
+pub fn constant_time_eq_secret(presented: &[u8], expected: &[u8]) -> bool {
+    let key = random_bytes(32);
+    let expected_tag = hmac_sha256(&key, expected);
+    hmac_verify(&key, presented, &expected_tag)
+}
+
+/// Normalize a client IP for rate-limit bucketing.
+///
+/// IPv6 addresses are collapsed to their `/64` prefix so rotating host bits
+/// within an allocation cannot bypass per-IP throttling or flood `kv_meta`.
+pub fn normalize_rate_limit_ip(ip: Option<&str>) -> String {
+    let Some(raw) = ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unknown".to_string();
+    };
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                let prefix = std::net::Ipv6Addr::from(
+                    u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+                );
+                format!("{prefix}/64")
+            }
+        }
+        Err(_) => raw.chars().take(64).collect(),
     }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+}
+
+/// Build an `AbortSignal.timeout(ms)` for outbound runtime fetches.
+pub fn timeout_signal(ms: u32) -> crate::error::ApiResult<worker::AbortSignal> {
+    use worker::wasm_bindgen::JsCast;
+    let constructor =
+        worker::js_sys::Reflect::get(&worker::js_sys::global(), &"AbortSignal".into())?;
+    let timeout: worker::js_sys::Function =
+        worker::js_sys::Reflect::get(&constructor, &"timeout".into())?.dyn_into()?;
+    let signal: worker::web_sys::AbortSignal = timeout
+        .call1(&constructor, &(ms as f64).into())?
+        .dyn_into()?;
+    Ok(worker::AbortSignal::from(signal))
 }
 
 /// Cryptographically random bytes from the platform CSPRNG.
@@ -216,8 +256,6 @@ pub fn random_token(len: usize) -> String {
 pub fn now_ms() -> i64 {
     Date::now().as_millis() as i64
 }
-
-use worker::Date;
 
 /// Escape a filename for safe inclusion in Markdown link/image text.
 ///
@@ -383,21 +421,62 @@ fn sniff_isobmff(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn is_svg(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
+    let head = &bytes[..bytes.len().min(4096)];
     let head = head.trim_prefix(b"\xEF\xBB\xBF");
-    let Ok(text) = std::str::from_utf8(head) else {
-        return false;
+    // Slicing at a fixed byte cap can split a trailing multi-byte UTF-8 char.
+    let text = match std::str::from_utf8(head) {
+        Ok(valid) => valid,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&head[..err.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
     };
-    let lower = text.trim_start().to_ascii_lowercase();
-    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+    let lower = text.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!doctype") {
+            let after_ws = after.trim_start();
+            if after_ws.starts_with("html") {
+                return false;
+            }
+            if !after_ws.starts_with("svg") {
+                return false;
+            }
+            let Some(end) = after_ws.find('>') else {
+                return false;
+            };
+            rest = &after_ws[end + 1..];
+        } else {
+            break;
+        }
+    }
+    if rest.starts_with("<html") {
         return false;
     }
-    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
+    if let Some(after) = rest.strip_prefix("<svg") {
+        return after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/');
+    }
+    false
 }
 
 #[cfg(test)]
 mod image_tests {
-    use super::image_content_type;
+    use super::{
+        constant_time_eq_secret, hmac_sha256, hmac_verify, image_content_type,
+        normalize_rate_limit_ip,
+    };
 
     #[test]
     fn png_header_and_extension_must_agree() {
@@ -419,6 +498,30 @@ mod image_tests {
             Some("image/svg+xml")
         );
         assert_eq!(
+            image_content_type(
+                "comment.svg",
+                b"<!-- Created with Inkscape -->\n<svg viewBox='0 0 1 1'></svg>"
+            ),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            image_content_type(
+                "doctype.svg",
+                b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg></svg>"
+            ),
+            Some("image/svg+xml")
+        );
+        // Ensure multi-byte UTF-8 characters split at the 4096-byte prefix cap still pass.
+        let mut utf8_svg = String::from("<svg><text>");
+        while utf8_svg.len() < 4095 {
+            utf8_svg.push('a');
+        }
+        utf8_svg.push_str("中文</text></svg>");
+        assert_eq!(
+            image_content_type("utf8-boundary.svg", utf8_svg.as_bytes()),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
             image_content_type("a.jxl", &[0xff, 0x0a, 0x00]),
             Some("image/jxl")
         );
@@ -433,11 +536,45 @@ mod image_tests {
     #[test]
     fn rejects_non_images() {
         assert_eq!(image_content_type("a.svg", b"<html><svg></svg>"), None);
+        assert_eq!(
+            image_content_type("a.svg", b"<!DOCTYPE html><svg></svg>"),
+            None
+        );
+        assert_eq!(image_content_type("a.svg", b"<svgfake></svgfake>"), None);
+        assert_eq!(image_content_type("a.svg", b"<svg>\xff\xfe</svg>"), None);
         assert_eq!(image_content_type("a.pdf", b"%PDF-1.7"), None);
         assert_eq!(image_content_type("a.html", b"<html>"), None);
         assert_eq!(
             image_content_type("a.svg", b"<?xml version='1.0'?><html>"),
             None
         );
+    }
+
+    #[test]
+    fn rate_limit_ip_buckets_ipv6_by_slash_64() {
+        assert_eq!(normalize_rate_limit_ip(Some("198.51.100.42")), "198.51.100.42");
+        assert_eq!(
+            normalize_rate_limit_ip(Some("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(
+            normalize_rate_limit_ip(Some("2001:db8:1:2::1")),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(
+            normalize_rate_limit_ip(Some("::ffff:198.51.100.42")),
+            "198.51.100.42"
+        );
+        assert_eq!(normalize_rate_limit_ip(None), "unknown");
+    }
+
+    #[test]
+    fn secret_comparison_and_hmac_verify() {
+        assert!(constant_time_eq_secret(b"secret", b"secret"));
+        assert!(!constant_time_eq_secret(b"secret", b"secre"));
+        assert!(!constant_time_eq_secret(b"secret", b"secrex"));
+        let tag = hmac_sha256(b"key", b"msg");
+        assert!(hmac_verify(b"key", b"msg", &tag));
+        assert!(!hmac_verify(b"key", b"other", &tag));
     }
 }

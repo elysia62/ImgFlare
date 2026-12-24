@@ -33,6 +33,14 @@ class Element extends EventTarget {
   focus() {}
   select() {}
   setAttribute(key: string, value: string) { (this as any)[key] = value; }
+  get firstChild(): Element | null { return this.children[0] ?? null; }
+  insertBefore(node: Element, ref: Element | null) {
+    node.remove();
+    node.parent = this;
+    const index = ref ? this.children.indexOf(ref) : -1;
+    if (index >= 0) this.children.splice(index, 0, node);
+    else this.children.push(node);
+  }
   append(...nodes: Element[]) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); } }
   remove() {
     if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this);
@@ -186,6 +194,7 @@ test('search supersedes an in-flight load and ignores late results and finalizer
   const list = new Element(), more = new Element(), search = new Element();
   const browser = new FileBrowser({list:list as any,loadMore:more as any,search:search as any});
   const first = browser.refresh();
+  expect(list.querySelector('.empty-state')!.textContent).toBe('加载中…');
   search.value = 'latest';
   search.dispatchEvent(new Event('input'));
   await new Promise(resolve => setTimeout(resolve,270));
@@ -234,19 +243,20 @@ test('clear and dismiss retain hashing and checking work until it finishes', asy
   expect(queue.activeCount).toBe(0);
 });
 
-test('retry cannot bypass file size or extension validation', async () => {
+test('retry cannot bypass empty, oversized or unsupported validation', async () => {
   let requests = 0;
   globalThis.fetch = Object.assign(async () => {
     requests++;
     return Response.json({success:true,exists:false});
   }, {preconnect: fetch.preconnect});
   const queue = new UploadQueue(4);
-  queue.add([new File(['oversized'],'large.png'),new File(['x'],'small.txt')]);
+  queue.add([new File([],'empty.png'),new File(['oversized'],'large.png'),new File(['x'],'small.txt')]);
   const rejected = queue.list();
-  expect(rejected.map(task => task.state)).toEqual(['failed','failed']);
+  expect(rejected.map(task => task.state)).toEqual(['failed','failed','failed']);
+  expect(rejected[0]!.error).toBe('empty_file');
   for (const task of rejected) queue.retry(task.key);
   await tick();
-  expect(queue.list().map(task => task.state)).toEqual(['failed','failed']);
+  expect(queue.list().map(task => task.state)).toEqual(['failed','failed','failed']);
   expect(queue.activeCount).toBe(0);
   expect(requests).toBe(0);
   expect(Xhr.instances.length).toBe(0);
@@ -298,4 +308,31 @@ test('shared response validation rejects malformed success and duplicate results
 
 test('unsupported thumbnail runtime falls back without blocking upload', async () => {
   expect(await makeThumbnail(new Blob(['image']))).toBeNull();
+});
+
+test('thumbnail generation skips small images and SVGs without upscaling', async () => {
+  let decoded = 0;
+  const origBitmap = (globalThis as any).createImageBitmap;
+  (globalThis as any).createImageBitmap = async () => { decoded += 1; return { width: 100, height: 100, close() {} }; };
+  try {
+    expect(await makeThumbnail(new Blob(['<svg/>'], { type: 'image/svg+xml' }))).toBeNull();
+    expect(await makeThumbnail(new Blob([new Uint8Array(8 * 1024)], { type: 'image/png' }))).toBeNull();
+    expect(await makeThumbnail({ naturalWidth: 128, naturalHeight: 128 } as HTMLImageElement)).toBeNull();
+    expect(decoded).toBe(0);
+  } finally {
+    if (origBitmap) (globalThis as any).createImageBitmap = origBitmap;
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+  }
+});
+
+test('FileBrowser prepends freshly uploaded images and updates count', async () => {
+  globalThis.fetch = Object.assign(async () => page(['first']), { preconnect: fetch.preconnect });
+  const list = new Element(), more = new Element(), search = new Element();
+  const browser = new FileBrowser({ list: list as any, loadMore: more as any, search: search as any });
+  await browser.refresh();
+  expect(browser.totalCount).toBe(3);
+  browser.addUploaded(file('newest'));
+  expect(browser.totalCount).toBe(4);
+  expect(list.children.length).toBe(2);
+  expect(list.children[0]!.querySelector('.shot-name')!.textContent).toBe('newest.png');
 });

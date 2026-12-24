@@ -47,6 +47,7 @@ let rejectBackup = false;
 let backupWrites = 0;
 let rejectDelete = false;
 let imageReads = 0;
+let imageHeads = 0;
 let beforePut: (key: string) => Promise<void> = async () => {};
 let afterPut: (key: string) => Promise<void> = async () => {};
 let beforeDelete: (key: string) => Promise<void> = async () => {};
@@ -100,6 +101,7 @@ const outbound = async (request: RuntimeRequest) => {
     const object = objects.get(key);
     if (!object) return new Response(null, { status: 404 });
     if (request.method === 'GET') imageReads++;
+    if (request.method === 'HEAD') imageHeads++;
     const range = request.headers.get('range');
     let bytes = object.bytes;
     const headers: Record<string, string> = { ...object.headers, etag: '"test-etag"', 'last-modified': 'Thu, 01 Oct 2026 00:00:00 GMT' };
@@ -176,6 +178,12 @@ try {
   const loginPage = await call('/login');
   assert.equal(loginPage.status, 200);
   assert.match(await loginPage.text(), /test-site-key/);
+  const csp = loginPage.headers.get('content-security-policy') ?? '';
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /img-src 'self' data:;/);
+  const rawLoginHtml = await call('/login.html');
+  assert.equal(rawLoginHtml.status, 302);
+  assert.equal(rawLoginHtml.headers.get('location'), '/login');
   assert.equal((await login('wrong-password')).status, 401);
   assert.equal((await login(bindings.ADMIN_PASSWORD, 'invalid')).status, 403);
   const signedIn = await login();
@@ -221,8 +229,17 @@ try {
   assert.equal(await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first(), null);
   assert.equal((await attemptLogin('wrong-password','invalid')).status,403);
   assert.equal((await db.prepare('SELECT value FROM kv_meta WHERE key=?').bind(loginKey).first<string>('value'))?.split(':')[0], '1');
-  await db.prepare('DELETE FROM kv_meta WHERE key=?').bind(loginKey).run();
-  console.log('✓ Atomic login limits, window expiry and successful-login reset');
+  // IPv6 addresses in the same /64 share one rate-limit bucket.
+  const v6Attempt = (ip: string) => call('/api/login', {
+    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+    body: json({ username: bindings.ADMIN_USERNAME, password: 'wrong-password', 'cf-turnstile-response': 'valid-test-challenge' }),
+  });
+  for (let i = 1; i <= 8; i++) {
+    assert.equal((await v6Attempt(`2001:db8:cafe:1::${i}`)).status, 401);
+  }
+  assert.equal((await v6Attempt('2001:db8:cafe:1::99')).status, 429);
+  await db.prepare("DELETE FROM kv_meta WHERE key LIKE 'login\\_fail%' ESCAPE '\\'").run();
+  console.log('✓ Atomic login limits, IPv6 /64 bucketing, window expiry and successful-login reset');
 
   const tokenResponse = await call('/api/tokens', { method: 'POST', headers: adminHeaders, body: json({ name: "油猴 ' token\n\u0000" }) });
   assert.equal(tokenResponse.status, 200);
@@ -489,7 +506,28 @@ try {
   assert.equal(thumb.status, 200, await thumb.clone().text());
   file.thumbnailUrl = (await responseBody<{ data: { thumbnailUrl: string } }>(thumb)).data.thumbnailUrl;
   assert.match(file.thumbnailUrl, /\/t\//);
+  const headsBeforeThumb = imageHeads;
   assert.deepEqual(Buffer.from(await (await call(new URL(file.thumbnailUrl).pathname)).arrayBuffer()),png);
+  assert.equal(imageHeads, headsBeforeThumb, 'cold thumbnail GET skips redundant R2 HEAD');
+
+  // SVG with leading comment + multi-byte UTF-8 boundary and 255-char CJK filename both succeed.
+  let svgText = '<!-- Inkscape export -->\n<svg xmlns="http://www.w3.org/2000/svg"><text>';
+  while (svgText.length < 4095) svgText += 'x';
+  svgText += '中文</text></svg>';
+  const svgBytes = Buffer.from(svgText, 'utf8');
+  const svgForm = new FormData();
+  const longCjkName = '图'.repeat(251) + '.svg';
+  svgForm.append('file', new Blob([svgBytes], { type: 'image/svg+xml' }), longCjkName);
+  const svgRes = await call('/api/upload', {
+    method: 'POST',
+    headers: { 'X-API-Key': token.token, 'X-File-SHA256': createHash('sha256').update(svgBytes).digest('hex') },
+    body: svgForm,
+  });
+  assert.equal(svgRes.status, 200, await svgRes.clone().text());
+  const svgFile = (await responseBody<UploadResult>(svgRes)).file;
+  const svgObj = storedObject('/imgflare-test' + new URL(svgFile.url).pathname);
+  assert.ok((svgObj.headers['x-amz-meta-original-name'] ?? '').length <= 512, 'R2 metadata value is bounded');
+  assert.equal((await call('/api/files/' + svgFile.id, { method: 'DELETE', headers: adminHeaders })).status, 204);
 
   // Same timestamp ties and concurrent newer insertions must not shift a cursor.
   const inserted = [];
@@ -539,9 +577,13 @@ try {
   console.log('✓ Upload/dedup, 50 MiB streaming, thumbnails, cursors, HTTP caching and recoverable upload failure');
 
   await db.prepare('INSERT INTO kv_meta(key,value) VALUES (?,?)').bind("quote'\nkey", "中文\u0000value'\n").run();
+  await db.prepare('INSERT INTO kv_meta(key,value) VALUES (?,?)').bind('login_fail:198.51.100.99', '3:' + Date.now()).run();
   const beforeSnapshot = new Map<string, Record<string, unknown>[]>();
   for (const table of ['files','api_tokens','kv_meta','cleanup_jobs','backup_snapshots']) {
-    beforeSnapshot.set(table,(await db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()).results);
+    const query = table === 'kv_meta'
+      ? "SELECT * FROM kv_meta WHERE key NOT LIKE 'login\\_fail%' ESCAPE '\\' ORDER BY 1"
+      : `SELECT * FROM ${table} ORDER BY 1`;
+    beforeSnapshot.set(table,(await db.prepare(query).all()).results);
   }
   const backup = await call('/api/backup/run', { method: 'POST', headers: adminHeaders });
   assert.equal(backup.status, 200, await backup.clone().text());
@@ -550,6 +592,7 @@ try {
   assert.equal(downloaded.status, 200);
   const sql = await downloaded.text();
   assert.match(sql, /CREATE TABLE IF NOT EXISTS files/);
+  assert.ok(!sql.includes(Buffer.from('login_fail:198.51.100.99').toString('hex').toUpperCase()), 'ephemeral login throttles are excluded from backup');
   assert.equal(createHash('sha256').update(sql).digest('hex'), report.sha256);
   const restored = await mf.getD1Database('RESTORE');
   await executeScript(restored, sql);
@@ -559,6 +602,7 @@ try {
     assert.deepEqual(copy, original, table);
     assert.deepEqual((await restored.prepare(`PRAGMA table_info(${table})`).all()).results,(await db.prepare(`PRAGMA table_info(${table})`).all()).results,table+' columns');
   }
+  await db.prepare("DELETE FROM kv_meta WHERE key = 'login_fail:198.51.100.99'").run();
   // Snapshot export precedes registration of this very backup.
   assert.equal(await restored.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first<number>('n'),0);
   assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM backup_snapshots').first<number>('n'),1);
@@ -749,10 +793,22 @@ try {
   assert.equal((await call('/api/tokens/' + token.id, { method: 'DELETE', headers: adminHeaders })).status, 204);
   assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM kv_meta WHERE key GLOB 'token_touch:*'").first<number>('n'), 0);
   assert.equal((await call('/api/upload/check', { method: 'POST', headers: keyHeaders, body: json({ sha256: imageHash }) })).status, 401);
-  await mf.setOptions(runtimeOptions({ ...bindings, SESSION_SECRET: randomBytes(32).toString('hex') }));
+
+  // Server-side session revocation invalidates existing cookies across devices,
+  // while a subsequent login still succeeds immediately.
+  const revokeAll = await call('/api/logout', { method: 'POST', headers: adminHeaders, body: json({ all: true }) });
+  assert.equal(revokeAll.status, 200);
   assert.equal((await call('/api/files', { headers: adminHeaders })).status, 401);
+  assert.equal((await call('/', { headers: { Cookie: cookie } })).status, 302);
+  const relogin = await login();
+  assert.equal(relogin.status, 200);
+  const freshCookie = relogin.headers.get('set-cookie')!.split(';')[0]!;
+  assert.equal((await call('/api/files', { headers: { Cookie: freshCookie } })).status, 200);
+
+  await mf.setOptions(runtimeOptions({ ...bindings, SESSION_SECRET: randomBytes(32).toString('hex') }));
+  assert.equal((await call('/api/files', { headers: { Cookie: freshCookie } })).status, 401);
   assert.equal((await login()).status, 200);
-  console.log('✓ Token revocation and signing-secret rotation');
+  console.log('✓ Token revocation, logout-all session revocation and signing-secret rotation');
 } finally {
   await mf.dispose();
   await rm(state, { recursive: true, force: true });

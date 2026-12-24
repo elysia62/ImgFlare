@@ -4,15 +4,16 @@
 //! password recovery — the password lives in the `ADMIN_PASSWORD` secret and
 //! sessions are stateless signed cookies, so nothing auth-related is persisted.
 
-use crate::config::{secret, var};
+use crate::config::{admin_password, admin_username};
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::utils::{
-    base64url_decode, base64url_encode, constant_time_eq, hmac_sha256, now_ms, sha256_hex,
+    base64url_decode, base64url_encode, constant_time_eq_secret, hmac_sha256, hmac_verify,
+    normalize_rate_limit_ip, now_ms, sha256_hex,
 };
 use worker::{Env, Request};
 
-pub const SESSION_COOKIE: &str = "pih_session";
+const SESSION_COOKIE: &str = "pih_session";
 
 /// How the caller proved who they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,11 +39,11 @@ impl Principal {
 /// Both comparisons always run, and the results are combined at the end, so the
 /// response time does not reveal which of the two was wrong.
 pub fn verify_credentials(env: &Env, username: &str, password: &str) -> ApiResult<bool> {
-    let expected_user = var(env, "ADMIN_USERNAME")?;
-    let expected_pass = secret(env, "ADMIN_PASSWORD")?;
+    let expected_user = admin_username(env)?;
+    let expected_pass = admin_password(env)?;
 
-    let user_ok = constant_time_eq(username.as_bytes(), expected_user.as_bytes());
-    let pass_ok = constant_time_eq(password.as_bytes(), expected_pass.as_bytes());
+    let user_ok = constant_time_eq_secret(username.trim().as_bytes(), expected_user.as_bytes());
+    let pass_ok = constant_time_eq_secret(password.as_bytes(), expected_pass.as_bytes());
 
     Ok(user_ok & pass_ok)
 }
@@ -64,14 +65,19 @@ struct SessionPayload {
     nonce: String,
 }
 
-/// Issue a fresh session cookie value.
-pub fn create_session(env: &Env) -> ApiResult<String> {
+/// Issue a fresh session cookie value, advancing `iat` past any prior revocation timestamp.
+pub async fn create_session(env: &Env, db: &Db) -> ApiResult<String> {
     let secret = crate::config::session_secret(env)?;
+    let revoked_before = db.session_revoked_before().await?;
     let now = now_ms();
+    let iat = match revoked_before {
+        Some(revoked) if now <= revoked => revoked + 1,
+        _ => now,
+    };
 
     let payload = SessionPayload {
-        iat: now,
-        exp: now + crate::config::SESSION_TTL_SECONDS * 1000,
+        iat,
+        exp: iat + crate::config::SESSION_TTL_SECONDS * 1000,
         nonce: crate::utils::random_token(24),
     };
 
@@ -86,19 +92,18 @@ pub fn create_session(env: &Env) -> ApiResult<String> {
     ))
 }
 
-/// Verify a cookie value. Returns `Ok(())` when the signature is valid and the
-/// session has not expired.
-pub fn verify_session(cookie_value: &str, env: &Env) -> ApiResult<()> {
+/// Verify a cookie value. Returns the verified payload when the signature is
+/// valid and the session has not expired.
+fn verify_session_payload(cookie_value: &str, env: &Env) -> ApiResult<SessionPayload> {
     let secret = crate::config::session_secret(env)?;
 
     let (payload_b64, sig_b64) = cookie_value.split_once('.').ok_or(ApiError::Unauthorized)?;
 
     let payload_json = base64url_decode(payload_b64).ok_or(ApiError::Unauthorized)?;
     let provided_sig = base64url_decode(sig_b64).ok_or(ApiError::Unauthorized)?;
-    let expected_sig = hmac_sha256(secret.as_bytes(), &payload_json);
 
     // Signature first — never parse untrusted payload before authenticity.
-    if !constant_time_eq(&provided_sig, &expected_sig) {
+    if !hmac_verify(secret.as_bytes(), &payload_json, &provided_sig) {
         return Err(ApiError::Unauthorized);
     }
 
@@ -114,7 +119,17 @@ pub fn verify_session(cookie_value: &str, env: &Env) -> ApiResult<()> {
         return Err(ApiError::Unauthorized);
     }
 
-    Ok(())
+    Ok(payload)
+}
+
+/// Revoke all sessions issued at or before the current instant.
+pub async fn revoke_all_sessions(db: &Db) -> ApiResult<()> {
+    let now = now_ms();
+    let cutoff = match db.session_revoked_before().await? {
+        Some(prev) if prev >= now => prev + 1,
+        _ => now,
+    };
+    db.set_session_revoked_before(cutoff).await
 }
 
 /// The `Set-Cookie` header for a new session.
@@ -142,11 +157,19 @@ fn session_cookie_from_request(req: &Request) -> Option<String> {
     None
 }
 
-/// Does this request carry a valid session cookie?
-pub fn has_valid_session(req: &Request, env: &Env) -> bool {
-    match session_cookie_from_request(req) {
-        Some(v) => verify_session(&v, env).is_ok(),
-        None => false,
+/// Does this request carry a valid, unrevoked session cookie?
+pub async fn has_valid_session(req: &Request, env: &Env, db: &Db) -> bool {
+    let Some(v) = session_cookie_from_request(req) else {
+        return false;
+    };
+    let Ok(payload) = verify_session_payload(&v, env) else {
+        return false;
+    };
+    match db.session_revoked_before().await {
+        Ok(Some(revoked)) => payload.iat > revoked,
+        Ok(None) => true,
+        // Fail closed if D1 cannot confirm revocation state.
+        Err(_) => false,
     }
 }
 
@@ -171,7 +194,7 @@ pub async fn authenticate(req: &Request, env: &Env, db: &Db) -> ApiResult<Princi
         return verify_api_token(db, &token).await;
     }
 
-    if has_valid_session(req, env) {
+    if has_valid_session(req, env, db).await {
         return Ok(Principal::Admin);
     }
 
@@ -207,16 +230,26 @@ pub async fn verify_api_token(db: &Db, presented: &str) -> ApiResult<Principal> 
 
 // Login throttling
 
-/// Attempts allowed per IP in a fixed window; success clears the counter.
+/// Attempts allowed per IP (or IPv6 /64) in a fixed window; success clears the counter.
 const LOGIN_MAX_ATTEMPTS: i64 = 8;
+/// Global cap across all IPs in the same window so distributed attacks cannot
+/// brute-force the single admin account or flood `kv_meta` with per-IP rows.
+const LOGIN_GLOBAL_MAX_ATTEMPTS: i64 = 32;
+const LOGIN_GLOBAL_KEY: &str = "login_fail_global";
 pub const LOGIN_WINDOW_MS: i64 = 15 * 60 * 1000;
 
 fn login_key(ip: Option<&str>) -> String {
-    format!("login_fail:{}", ip.unwrap_or("unknown"))
+    format!("login_fail:{}", normalize_rate_limit_ip(ip))
 }
 
-/// Reserve an attempt atomically before checking Turnstile or credentials.
+/// Reserve global and per-IP attempts atomically before checking Turnstile or credentials.
 pub async fn check_login_allowed(db: &Db, ip: Option<&str>) -> ApiResult<()> {
+    if !db
+        .reserve_login_attempt(LOGIN_GLOBAL_KEY, LOGIN_WINDOW_MS, LOGIN_GLOBAL_MAX_ATTEMPTS)
+        .await?
+    {
+        return Err(ApiError::TooManyRequests("too_many_attempts"));
+    }
     if !db
         .reserve_login_attempt(&login_key(ip), LOGIN_WINDOW_MS, LOGIN_MAX_ATTEMPTS)
         .await?
@@ -227,7 +260,8 @@ pub async fn check_login_allowed(db: &Db, ip: Option<&str>) -> ApiResult<()> {
 }
 
 pub async fn clear_login_failures(db: &Db, ip: Option<&str>) -> ApiResult<()> {
-    db.meta_delete(&login_key(ip)).await
+    db.meta_delete(&login_key(ip)).await?;
+    db.meta_delete(LOGIN_GLOBAL_KEY).await
 }
 
 // CSRF

@@ -17,10 +17,12 @@ pub async fn handle_get(
 ) -> ApiResult<Response> {
     let (id, ext) = parse_public_image(name).ok_or(ApiError::NotFound("not_found"))?;
     let key = format!("{prefix}/{id}.{ext}");
-    let record = db
-        .find_file_by_key(&key)
-        .await?
-        .ok_or(ApiError::NotFound("not_found"))?;
+    let record = match prefix {
+        "i" => db.find_file_by_r2_key(&key).await?,
+        "t" => db.find_file_by_thumbnail_key(&key).await?,
+        _ => None,
+    }
+    .ok_or(ApiError::NotFound("not_found"))?;
     let mut url = req.url()?;
     url.set_query(None);
     let cache_headers = Headers::new();
@@ -47,6 +49,48 @@ pub async fn handle_get(
             .with_status(cached.status_code())
             .with_headers(cached.headers().clone()));
     }
+
+    let fallback_modified = || {
+        worker::js_sys::Date::new(&worker::wasm_bindgen::JsValue::from_f64(
+            record.created_at as f64,
+        ))
+        .to_utc_string()
+        .as_string()
+        .unwrap_or_default()
+    };
+
+    // Fast path for plain cold thumbnail GET: fetch directly in one R2 round-trip
+    // instead of issuing a separate HEAD before GET.
+    let has_validators = req.headers().get("Range")?.is_some()
+        || req.headers().get("If-None-Match")?.is_some()
+        || req.headers().get("If-Modified-Since")?.is_some()
+        || req.headers().get("If-Range")?.is_some();
+    if prefix == "t" && req.method() == Method::Get && !has_validators {
+        let mut object = r2.get(&key).await?;
+        let raw_type = object
+            .headers()
+            .get("Content-Type")?
+            .unwrap_or_default();
+        let content_type =
+            canonical_image_type(&raw_type).ok_or(ApiError::NotFound("not_found"))?;
+        if !extension_matches(&ext, content_type) {
+            return Err(ApiError::NotFound("not_found"));
+        }
+        let size = object
+            .headers()
+            .get("Content-Length")?
+            .and_then(|v| v.parse::<u64>().ok());
+        let etag = object.headers().get("ETag")?;
+        let modified = object
+            .headers()
+            .get("Last-Modified")?
+            .unwrap_or_else(fallback_modified);
+        let headers = image_headers(content_type, size, etag.as_deref(), &modified)?;
+        object = object.with_headers(headers).with_status(200);
+        cache_image(ctx, &url, &mut object)?;
+        return Ok(object);
+    }
+
     let (content_type, size, etag, object_modified) = if prefix == "i" {
         (
             record.content_type.clone(),
@@ -71,24 +115,21 @@ pub async fn handle_get(
     if !extension_matches(&ext, content_type) {
         return Err(ApiError::NotFound("not_found"));
     }
-    let modified = object_modified.unwrap_or_else(|| {
-        worker::js_sys::Date::new(&worker::wasm_bindgen::JsValue::from_f64(
-            record.created_at as f64,
-        ))
-        .to_utc_string()
-        .as_string()
-        .unwrap_or_default()
-    });
-    let headers = image_headers(content_type, size, etag.as_deref(), &modified)?;
+    let modified = object_modified.unwrap_or_else(fallback_modified);
+    let headers = image_headers(content_type, Some(size), etag.as_deref(), &modified)?;
     let none_match = req.headers().get("If-None-Match")?;
     let not_modified = match none_match {
         Some(value) => {
             value.trim() == "*"
-                || etag.as_deref().is_some_and(|e| {
-                    value
-                        .split(',')
-                        .any(|v| v.trim().trim_start_matches("W/") == e)
-                })
+                || etag
+                    .as_deref()
+                    .filter(|e| !e.is_empty())
+                    .is_some_and(|e| {
+                        let target = e.trim_start_matches("W/");
+                        value
+                            .split(',')
+                            .any(|v| v.trim().trim_start_matches("W/") == target)
+                    })
         }
         None => req.headers().get("If-Modified-Since")?.is_some_and(|v| {
             let date = worker::js_sys::Date::parse(&v);
@@ -135,26 +176,33 @@ pub async fn handle_get(
         .with_headers(headers)
         .with_status(if normalized.is_some() { 206 } else { 200 });
     if normalized.is_none() {
-        let cached = object.cloned()?;
-        let key = url.to_string();
-        ctx.wait_until(async move {
-            if let Err(error) = Cache::default().put(key, cached).await {
-                worker::console_error!("image cache write failed: {error}");
-            }
-        });
+        cache_image(ctx, &url, &mut object)?;
     }
     Ok(object)
 }
 
+fn cache_image(ctx: &Context, url: &worker::Url, object: &mut Response) -> ApiResult<()> {
+    let cached = object.cloned()?;
+    let key = url.to_string();
+    ctx.wait_until(async move {
+        if let Err(error) = Cache::default().put(key, cached).await {
+            worker::console_error!("image cache write failed: {error}");
+        }
+    });
+    Ok(())
+}
+
 fn image_headers(
     content_type: &str,
-    size: u64,
+    size: Option<u64>,
     etag: Option<&str>,
     modified: &str,
 ) -> ApiResult<Headers> {
     let headers = Headers::new();
     headers.set("Content-Type", content_type)?;
-    headers.set("Content-Length", &size.to_string())?;
+    if let Some(size) = size {
+        headers.set("Content-Length", &size.to_string())?;
+    }
     headers.set("Cache-Control", "public, max-age=60, s-maxage=86400")?;
     headers.set("Accept-Ranges", "bytes")?;
     headers.set("Last-Modified", modified)?;

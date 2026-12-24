@@ -52,9 +52,6 @@ export class UploadQueue {
   /** Add files to the queue and start processing. */
   add(files: Iterable<File>): void {
     for (const file of files) {
-      if (file.size === 0) {
-        continue;
-      }
       const key = this.nextKey();
       const error = this.validationError(file);
       this.tasks.set(key, {
@@ -113,6 +110,7 @@ export class UploadQueue {
   // -- scheduler -----------------------------------------------------------
 
   private validationError(file: File): string | undefined {
+    if (file.size === 0) return 'empty_file';
     if (!IMAGE_EXT.test(file.name)) return 'unsupported_file_type';
     if (file.size > this.maxFileSize) return `文件超过大小限制（最大 ${formatBytes(this.maxFileSize)}）`;
     return undefined;

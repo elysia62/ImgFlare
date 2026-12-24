@@ -6,6 +6,7 @@
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light dark" />
     <title>ImgFlare · 个人图床</title>
+    <script src="/theme-init.js"></script>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body data-page="panel" data-max-upload-size="YOUR_MAX_UPLOAD_SIZE">
@@ -112,9 +113,17 @@
               上传队列
               <span id="queue-summary" class="queue-summary"></span>
             </h3>
-            <button id="clear-finished" class="btn btn-ghost btn-sm" type="button">
-              清除已完成
-            </button>
+            <div class="queue-header-actions">
+              <button id="copy-all-urls" class="btn btn-ghost btn-sm" type="button" hidden>
+                复制全部 URL
+              </button>
+              <button id="copy-all-markdown" class="btn btn-ghost btn-sm" type="button" hidden>
+                复制全部 Markdown
+              </button>
+              <button id="clear-finished" class="btn btn-ghost btn-sm" type="button">
+                清除已完成
+              </button>
+            </div>
           </div>
           <div id="queue" class="queue" aria-live="polite"></div>
         </div>
@@ -136,9 +145,23 @@
               autocomplete="off"
               aria-label="搜索图片"
             />
+            <button id="toggle-select" class="btn btn-ghost btn-sm" type="button">
+              批量操作
+            </button>
             <button id="refresh-files" class="btn btn-ghost btn-sm" type="button">
               刷新
             </button>
+          </div>
+        </div>
+
+        <div id="batch-bar" class="batch-bar" hidden>
+          <span id="batch-count" class="batch-count">已选 0 张</span>
+          <div class="batch-actions">
+            <button id="batch-select-all" class="btn btn-ghost btn-sm" type="button">全选已加载</button>
+            <button id="batch-copy-urls" class="btn btn-sm" type="button" disabled>复制链接</button>
+            <button id="batch-copy-markdown" class="btn btn-sm" type="button" disabled>复制 Markdown</button>
+            <button id="batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除</button>
+            <button id="batch-cancel" class="btn btn-ghost btn-sm" type="button">取消</button>
           </div>
         </div>
 
@@ -208,10 +231,35 @@
             <li>编辑脚本顶部的 <code>API_URL</code>（<code id="api-base-hint">—</code>）和 <code>API_TOKEN</code>，保存即可；无需登录面板。</li>
           </ul>
         </div>
+
+        <div class="card-inner">
+          <div class="card-inner-head">
+            <h3 class="sub-title">会话安全</h3>
+            <div class="card-inner-actions">
+              <button id="logout-all" class="btn btn-danger btn-sm" type="button">
+                退出所有设备
+              </button>
+            </div>
+          </div>
+          <p class="hint">
+            立即吊销所有已签发的管理会话 Cookie，其他浏览器与设备需要重新登录。不影响 API Token。
+          </p>
+        </div>
       </section>
     </main>
     <dialog id="preview-dialog" class="preview-dialog" aria-label="大图预览">
-      <img id="preview-dialog-img" src="" alt="" />
+      <div class="preview-shell">
+        <button id="preview-close" class="btn btn-sm preview-close" type="button" aria-label="关闭预览">×</button>
+        <img id="preview-dialog-img" src="" alt="" />
+        <div class="preview-bar">
+          <span id="preview-caption" class="preview-caption"></span>
+          <div class="preview-bar-actions">
+            <button id="preview-copy-url" class="btn btn-sm" type="button">复制链接</button>
+            <button id="preview-copy-md" class="btn btn-sm" type="button">Markdown</button>
+            <a id="preview-open" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">原图</a>
+          </div>
+        </div>
+      </div>
     </dialog>
 
     <div id="toasts" class="toasts" aria-live="polite"></div>

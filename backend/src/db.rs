@@ -76,11 +76,9 @@ impl Db {
         sql.push_str(include_str!("../schema.sql"));
         sql.push('\n');
         for row in rows {
-            let statement = row.statement.ok_or_else(|| {
-                ApiError::Internal(
-                    "backup exceeds 8 MiB of SQL data or 20000 rows; use wrangler d1 export".into(),
-                )
-            })?;
+            let statement = row
+                .statement
+                .ok_or(ApiError::Unprocessable("backup_limit_exceeded"))?;
             sql.push_str(&statement);
             sql.push('\n');
         }
@@ -151,10 +149,9 @@ impl Db {
                 "SELECT id, sha256, r2_key, original_name, content_type, size, etag, created_at, thumbnail_r2_key \
                  FROM files WHERE sha256 = ?",
             )
-            .bind(&[JsValue::from_str(sha256)])
-            .map_err(ApiError::from)?;
+            .bind(&[JsValue::from_str(sha256)])?;
 
-        stmt.first::<FileRecord>(None).await.map_err(ApiError::from)
+        Ok(stmt.first::<FileRecord>(None).await?)
     }
 
     /// Look up a file by primary key.
@@ -164,10 +161,9 @@ impl Db {
                 "SELECT id, sha256, r2_key, original_name, content_type, size, etag, created_at, thumbnail_r2_key \
                  FROM files WHERE id = ?",
             )
-            .bind(&[JsValue::from_str(id)])
-            .map_err(ApiError::from)?;
+            .bind(&[JsValue::from_str(id)])?;
 
-        stmt.first::<FileRecord>(None).await.map_err(ApiError::from)
+        Ok(stmt.first::<FileRecord>(None).await?)
     }
 
     /// Insert a new file row.
@@ -226,10 +222,18 @@ impl Db {
         Ok(())
     }
 
-    pub async fn find_file_by_key(&self, key: &str) -> ApiResult<Option<FileRecord>> {
+    pub async fn find_file_by_r2_key(&self, key: &str) -> ApiResult<Option<FileRecord>> {
         Ok(self
-            .prepare("SELECT * FROM files WHERE r2_key=? OR thumbnail_r2_key=?")
-            .bind(&[JsValue::from_str(key), JsValue::from_str(key)])?
+            .prepare("SELECT * FROM files WHERE r2_key = ?")
+            .bind(&[JsValue::from_str(key)])?
+            .first(None)
+            .await?)
+    }
+
+    pub async fn find_file_by_thumbnail_key(&self, key: &str) -> ApiResult<Option<FileRecord>> {
+        Ok(self
+            .prepare("SELECT * FROM files WHERE thumbnail_r2_key = ?")
+            .bind(&[JsValue::from_str(key)])?
             .first(None)
             .await?)
     }
@@ -356,12 +360,9 @@ impl Db {
                 "SELECT id, name, token_hash, created_at, last_used_at \
                  FROM api_tokens WHERE token_hash = ?",
             )
-            .bind(&[JsValue::from_str(token_hash)])
-            .map_err(ApiError::from)?;
+            .bind(&[JsValue::from_str(token_hash)])?;
 
-        stmt.first::<TokenRecord>(None)
-            .await
-            .map_err(ApiError::from)
+        Ok(stmt.first::<TokenRecord>(None).await?)
     }
 
     pub async fn list_tokens(&self) -> ApiResult<Vec<TokenRecord>> {
@@ -369,8 +370,8 @@ impl Db {
             "SELECT id, name, token_hash, created_at, last_used_at \
              FROM api_tokens ORDER BY created_at DESC",
         );
-        let result = stmt.all().await.map_err(ApiError::from)?;
-        result.results().map_err(ApiError::from)
+        let result = stmt.all().await?;
+        Ok(result.results()?)
     }
 
     pub async fn insert_token(&self, token: &TokenRecord) -> ApiResult<()> {
@@ -385,10 +386,9 @@ impl Db {
                 JsValue::from_str(&token.name),
                 JsValue::from_str(&token.token_hash),
                 JsValue::from_f64(token.created_at as f64),
-            ])
-            .map_err(ApiError::from)?;
+            ])?;
 
-        stmt.run().await.map_err(ApiError::from)?;
+        stmt.run().await?;
         Ok(())
     }
 
@@ -400,9 +400,8 @@ impl Db {
                 JsValue::from_f64(now as f64),
                 JsValue::from_str(id),
                 JsValue::from_f64((now - 3_600_000) as f64),
-            ])
-            .map_err(ApiError::from)?;
-        stmt.run().await.map_err(ApiError::from)?;
+            ])?;
+        stmt.run().await?;
         Ok(())
     }
 
@@ -410,9 +409,8 @@ impl Db {
     pub async fn delete_token(&self, id: &str) -> ApiResult<u64> {
         let stmt = self
             .prepare("DELETE FROM api_tokens WHERE id = ?")
-            .bind(&[JsValue::from_str(id)])
-            .map_err(ApiError::from)?;
-        let result = stmt.run().await.map_err(ApiError::from)?;
+            .bind(&[JsValue::from_str(id)])?;
+        let result = stmt.run().await?;
         Ok(result.meta()?.and_then(|m| m.changes).unwrap_or(0) as u64)
     }
 
@@ -440,17 +438,35 @@ impl Db {
     }
 
     pub async fn meta_delete(&self, key: &str) -> ApiResult<()> {
-        let stmt = self
-            .prepare("DELETE FROM kv_meta WHERE key = ?")
-            .bind(&[JsValue::from_str(key)])
-            .map_err(ApiError::from)?;
-        stmt.run().await.map_err(ApiError::from)?;
+        self.prepare("DELETE FROM kv_meta WHERE key = ?")
+            .bind(&[JsValue::from_str(key)])?
+            .run()
+            .await?;
         Ok(())
     }
 
-    /// Sweep only expired login windows, preserving current throttling.
+    pub async fn session_revoked_before(&self) -> ApiResult<Option<i64>> {
+        let value = self
+            .prepare("SELECT value FROM kv_meta WHERE key = 'session_revoked_before'")
+            .first::<String>(Some("value"))
+            .await?;
+        Ok(value.and_then(|v| v.parse::<i64>().ok()))
+    }
+
+    pub async fn set_session_revoked_before(&self, timestamp_ms: i64) -> ApiResult<()> {
+        self.prepare(
+            "INSERT INTO kv_meta(key, value) VALUES ('session_revoked_before', ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&[JsValue::from_str(&timestamp_ms.to_string())])?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    /// Sweep only expired login windows (per-IP and global), preserving active throttling.
     pub async fn prune_login_failures(&self) -> ApiResult<()> {
-        self.prepare("DELETE FROM kv_meta WHERE key LIKE 'login\\_fail:%' ESCAPE '\\' AND CAST(substr(value,instr(value,':')+1) AS INTEGER) < ?")
+        self.prepare("DELETE FROM kv_meta WHERE key LIKE 'login\\_fail%' ESCAPE '\\' AND CAST(substr(value,instr(value,':')+1) AS INTEGER) < ?")
             .bind(&[JsValue::from_f64(
                 (crate::utils::now_ms() - crate::auth::LOGIN_WINDOW_MS) as f64,
             )])?.run().await?;

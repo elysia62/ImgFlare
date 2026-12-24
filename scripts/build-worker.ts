@@ -95,6 +95,11 @@ async function resolveWasmBindgen() {
   rmSync(tarPath, { force: true });
   if (!existsSync(bin)) fail(`wasm-bindgen binary missing after extracting ${asset}`);
   chmodSync(bin, 0o755);
+  const extracted = spawnSync(bin, ["--version"], { encoding: "utf8" }).stdout?.match(/(\d+\.\d+\.\d+)/)?.[1];
+  if (extracted !== version) {
+    rmSync(`${TOOLS}/wasm-bindgen-${version}`, { recursive: true, force: true });
+    fail(`downloaded wasm-bindgen version mismatch: expected ${version}, got ${extracted ?? "unknown"}`);
+  }
   return bin;
 }
 

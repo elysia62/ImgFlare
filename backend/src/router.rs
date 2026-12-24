@@ -11,7 +11,7 @@ use crate::response;
 use crate::tokens;
 use crate::turnstile;
 use crate::upload;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use worker::{Env, Request, Response};
 
 /// Entry point for every HTTP request the Worker handles.
@@ -40,12 +40,14 @@ pub async fn route(req: Request, env: Env, ctx: worker::Context) -> Result<Respo
 
         // -- pages ---------------------------------------------------------
         (worker::Method::Get, ["login"]) => render_page(&env, &cfg, "/login.html", true).await,
+        (worker::Method::Get, ["login.html"]) => Ok(redirect_to("/login")),
 
         // The panel is the root page, but only for a signed-in admin. Anyone
         // else is bounced to the login form before a single byte of the panel
         // markup is sent.
         (worker::Method::Get, []) | (worker::Method::Get, ["index.html"]) => {
-            if auth::has_valid_session(&req, &env) {
+            let db = Db::from_env(&env)?;
+            if auth::has_valid_session(&req, &env, &db).await {
                 render_page(&env, &cfg, "/index.html", false).await
             } else {
                 Ok(redirect_to("/login"))
@@ -54,7 +56,7 @@ pub async fn route(req: Request, env: Env, ctx: worker::Context) -> Result<Respo
 
         // -- auth ----------------------------------------------------------
         (worker::Method::Post, ["api", "login"]) => handle_login(req, &env).await,
-        (worker::Method::Post, ["api", "logout"]) => handle_logout(req),
+        (worker::Method::Post, ["api", "logout"]) => handle_logout(req, &env).await,
 
         // -- upload --------------------------------------------------------
         (worker::Method::Post, ["api", "upload", "check"]) => handle_upload_check(req, &env).await,
@@ -165,9 +167,7 @@ async fn render_page(env: &Env, cfg: &Config, asset: &str, is_login: bool) -> Ap
         // The panel is per-user and must never be cached by an intermediary.
         ("Cache-Control", "no-store"),
     ] {
-        headers
-            .set(name, value)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        headers.set(name, value)?;
     }
 
     Ok(response::with_headers(200, headers, html.into_bytes()))
@@ -225,25 +225,53 @@ async fn handle_login(mut req: Request, env: &Env) -> ApiResult<Response> {
 
     auth::clear_login_failures(&db, ip.as_deref()).await?;
 
-    let cookie = auth::create_session(env)?;
+    let cookie = auth::create_session(env, &db).await?;
 
     let mut resp = response::ok(serde_json::json!({ "authenticated": true }));
     resp.headers_mut()
-        .set("Set-Cookie", &auth::session_set_cookie(&cookie))
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        .set("Set-Cookie", &auth::session_set_cookie(&cookie))?;
 
     Ok(resp)
 }
 
-fn handle_logout(req: Request) -> ApiResult<Response> {
+#[derive(Deserialize, Default)]
+struct LogoutRequest {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn handle_logout(mut req: Request, env: &Env) -> ApiResult<Response> {
     auth::check_origin(&req)?;
+
+    let text = req.text().await.unwrap_or_default();
+    let body: LogoutRequest = if text.trim().is_empty() {
+        LogoutRequest::default()
+    } else {
+        serde_json::from_str(&text).map_err(|_| ApiError::BadRequest("invalid_json"))?
+    };
+
+    if body.all {
+        let db = Db::from_env(env)?;
+        auth::require_admin(&req, env, &db).await?;
+        auth::revoke_all_sessions(&db).await?;
+    }
 
     let mut resp = response::ok(serde_json::json!({ "authenticated": false }));
     resp.headers_mut()
-        .set("Set-Cookie", &auth::session_clear_cookie())
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        .set("Set-Cookie", &auth::session_clear_cookie())?;
 
     Ok(resp)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeResponse {
+    pub authenticated: bool,
+    pub admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<&'static str>,
 }
 
 /// Who am I? Used by the front-end to decide between the panel and the login
@@ -251,23 +279,25 @@ fn handle_logout(req: Request) -> ApiResult<Response> {
 async fn handle_me(req: Request, env: &Env) -> ApiResult<Response> {
     let db = Db::from_env(env)?;
     match auth::authenticate(&req, env, &db).await {
-        Ok(principal) => Ok(response::ok(serde_json::json!({
-            "authenticated": true,
-            "admin": principal.is_admin(),
-            "username": if principal.is_admin() {
-                crate::config::var(env, "ADMIN_USERNAME").unwrap_or_default()
+        Ok(principal) => Ok(response::ok(MeResponse {
+            authenticated: true,
+            admin: principal.is_admin(),
+            username: Some(if principal.is_admin() {
+                crate::config::admin_username(env).unwrap_or_default()
             } else {
                 String::new()
-            },
-            "principal": match principal {
+            }),
+            principal: Some(match principal {
                 Principal::Admin => "admin",
                 Principal::Token { .. } => "token",
-            },
-        }))),
-        Err(_) => Ok(response::ok(serde_json::json!({
-            "authenticated": false,
-            "admin": false,
-        }))),
+            }),
+        })),
+        Err(_) => Ok(response::ok(MeResponse {
+            authenticated: false,
+            admin: false,
+            username: None,
+            principal: None,
+        })),
     }
 }
 
@@ -412,15 +442,9 @@ async fn handle_download_backup(req: Request, env: &Env, cfg: &Config) -> ApiRes
 
     // `Headers` is a reference type; `set` mutates through the shared handle.
     let headers = worker::Headers::new();
-    headers
-        .set("Content-Type", "application/sql")
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    headers
-        .set("Content-Disposition", "attachment; filename=\"latest.sql\"")
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    headers
-        .set("Cache-Control", "no-store")
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    headers.set("Content-Type", "application/sql")?;
+    headers.set("Content-Disposition", "attachment; filename=\"latest.sql\"")?;
+    headers.set("Cache-Control", "no-store")?;
 
     Ok(response::with_headers(200, headers, bytes))
 }
@@ -430,16 +454,7 @@ async fn handle_backup_status(req: Request, env: &Env, cfg: &Config) -> ApiResul
     auth::require_admin(&req, env, &db).await?;
 
     let status = backup::read_status(&crate::r2::R2::new(&cfg.r2)).await?;
-    // Field names must match `BackupStatus` in web/shared/types.ts exactly.
-    // The whole API is camelCase; a stray snake_case key here silently renders
-    // as `undefined` on the client instead of failing loudly.
-    Ok(response::ok(serde_json::json!({
-        "exists": status.exists,
-        "size": status.size,
-        "sha256": status.sha256,
-        "uploadedAt": status.uploaded_at,
-        "cron": "0 4 * * *",
-    })))
+    Ok(response::ok(status))
 }
 
 async fn handle_run_backup(req: Request, env: &Env, cfg: &Config) -> ApiResult<Response> {

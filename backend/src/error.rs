@@ -21,6 +21,8 @@ pub enum ApiError {
     PayloadTooLarge,
     /// 415 — unsupported media type / file extension.
     UnsupportedMediaType(&'static str),
+    /// 422 — request understood, but operation cannot proceed (e.g. size cap).
+    Unprocessable(&'static str),
     /// 429 — rate limited.
     TooManyRequests(&'static str),
     /// 500 — anything unexpected. The message is logged, never returned verbatim
@@ -38,6 +40,7 @@ impl ApiError {
             ApiError::NotFound(_) => 404,
             ApiError::PayloadTooLarge => 413,
             ApiError::UnsupportedMediaType(_) => 415,
+            ApiError::Unprocessable(_) => 422,
             ApiError::TooManyRequests(_) => 429,
             ApiError::Internal(_) => 500,
         }
@@ -52,6 +55,7 @@ impl ApiError {
             ApiError::NotFound(m) => m,
             ApiError::PayloadTooLarge => "file_too_large",
             ApiError::UnsupportedMediaType(m) => m,
+            ApiError::Unprocessable(m) => m,
             ApiError::TooManyRequests(m) => m,
             ApiError::Internal(_) => "internal_error",
         }

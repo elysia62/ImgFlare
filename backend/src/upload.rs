@@ -61,13 +61,13 @@ impl FileInfo {
 ///
 /// The filename is escaped so brackets or parentheses in a name cannot break out
 /// of the Markdown construct.
-pub fn build_markdown(name: &str, url: &str) -> String {
+fn build_markdown(name: &str, url: &str) -> String {
     let label = escape_markdown_text(name);
     format!("![{label}]({url})")
 }
 
 /// Storage key and public path for one image.
-pub fn r2_key_for(id: &str, ext: &str) -> String {
+fn r2_key_for(id: &str, ext: &str) -> String {
     format!("i/{id}.{ext}")
 }
 
@@ -202,7 +202,7 @@ pub async fn handle_upload(
         original_name: original_name.clone(),
         content_type: content_type.to_string(),
         size: size as i64,
-        etag: Some(etag),
+        etag: (!etag.is_empty()).then_some(etag),
         created_at: now_ms(),
         thumbnail_r2_key,
     };
@@ -215,7 +215,7 @@ pub async fn handle_upload(
 
         // Lost a race against a concurrent upload of the same bytes. That upload
         // owns the public name, so drop the object we just wrote.
-        Err(_) => {
+        Err(insert_err) => {
             // Staging jobs remain durable when either cleanup or D1 fails.
             if let Err(error) = crate::cleanup::key(db, &r2, &record.r2_key).await {
                 worker::console_error!("upload cleanup deferred: {error}");
@@ -232,9 +232,9 @@ pub async fn handle_upload(
                 }),
                 // The insert failed for some reason *other* than a duplicate, and
                 // there is nothing to fall back to.
-                None => Err(ApiError::Internal(
-                    "insert failed and no duplicate row found".into(),
-                )),
+                None => Err(ApiError::Internal(format!(
+                    "insert failed ({insert_err}) and no duplicate row found"
+                ))),
             }
         }
     }
@@ -245,7 +245,7 @@ pub async fn handle_upload(
 /// A browser normally sends only the basename, but a hand-rolled client could
 /// send `../../etc/passwd`. The R2 key never uses the filename anyway; this only
 /// protects the stored `original_name` and the rendered UI.
-pub fn sanitize_filename(name: &str) -> String {
+fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
 
     // Drop control characters, which have no place in a display name.

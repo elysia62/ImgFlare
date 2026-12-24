@@ -36,7 +36,7 @@ export async function initApp(): Promise<void> {
   // admin and redirects everyone else.
   byId('api-base-hint').textContent = window.location.origin;
 
-  initTabs();
+  const activateTab = initTabs();
 
   const maxSize = Number(document.body.dataset.maxUploadSize ?? DEFAULT_MAX_SIZE);
   const queue = new UploadQueue(Number.isFinite(maxSize) ? maxSize : DEFAULT_MAX_SIZE);
@@ -49,11 +49,27 @@ export async function initApp(): Promise<void> {
     list: byId('file-list'),
     loadMore: byId<HTMLButtonElement>('load-more'),
     search: byId<HTMLInputElement>('search'),
+    batch: {
+      toggle: byId<HTMLButtonElement>('toggle-select'),
+      bar: byId('batch-bar'),
+      count: byId('batch-count'),
+      selectAll: byId<HTMLButtonElement>('batch-select-all'),
+      copyUrls: byId<HTMLButtonElement>('batch-copy-urls'),
+      copyMarkdown: byId<HTMLButtonElement>('batch-copy-markdown'),
+      deleteSelected: byId<HTMLButtonElement>('batch-delete'),
+      cancel: byId<HTMLButtonElement>('batch-cancel'),
+    },
   });
 
   // -- upload surface -------------------------------------------------------
 
   dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      fileInput.click();
+    }
+  });
 
   fileInput.addEventListener('change', () => {
     if (fileInput.files && fileInput.files.length > 0) {
@@ -100,22 +116,52 @@ export async function initApp(): Promise<void> {
 
     if (files.length > 0) {
       event.preventDefault();
+      activateTab('upload');
       queue.add(files);
     }
   });
 
-  // Re-render the queue whenever it changes.
+  // Re-render the queue whenever it changes, and sync fresh uploads into the gallery.
   const queueWrap = byId('queue-wrap');
+  const copyAllUrls = byId<HTMLButtonElement>('copy-all-urls');
+  const copyAllMarkdown = byId<HTMLButtonElement>('copy-all-markdown');
+  const syncedUploads = new Set<string>();
   let queueFrame = 0;
+  const completedTasks = () =>
+    queue.list().filter((t) => (t.state === 'success' || t.state === 'duplicate') && t.result?.file);
+  const syncUploadedFiles = () => {
+    for (const task of queue.list()) {
+      if (task.state === 'success' && task.result?.file && !task.result.deduplicated && !syncedUploads.has(task.key)) {
+        syncedUploads.add(task.key);
+        browser.addUploaded(task.result.file);
+      }
+    }
+  };
   queue.subscribe(() => {
+    syncUploadedFiles();
     if (queueFrame) return;
     queueFrame = requestAnimationFrame(() => {
-    queueFrame = 0;
-    queueWrap.hidden = queue.list().length === 0;
-    renderQueue(queueList, queue);
-    renderQueueSummary(queue);
+      queueFrame = 0;
+      const tasks = queue.list();
+      queueWrap.hidden = tasks.length === 0;
+      const hasCompleted = completedTasks().length > 0;
+      copyAllUrls.hidden = !hasCompleted;
+      copyAllMarkdown.hidden = !hasCompleted;
+      renderQueue(queueList, queue);
+      renderQueueSummary(queue);
     });
   });
+
+  const copyCompleted = (kind: 'url' | 'markdown') => {
+    const completed = completedTasks();
+    if (completed.length === 0) return;
+    const text = completed
+      .map((t) => (kind === 'url' ? t.result!.file.url : t.result!.file.markdown))
+      .join('\n');
+    void copyWithFeedback(text, `${completed.length} 个${kind === 'url' ? ' URL' : ' Markdown'}`, copyText);
+  };
+  copyAllUrls.addEventListener('click', () => copyCompleted('url'));
+  copyAllMarkdown.addEventListener('click', () => copyCompleted('markdown'));
 
   // -- toolbar --------------------------------------------------------------
 
@@ -166,6 +212,23 @@ export async function initApp(): Promise<void> {
 
   byId('backup-download').setAttribute('href', BACKUP_DOWNLOAD_URL);
 
+  byId('logout-all').addEventListener('click', () => {
+    void (async () => {
+      if (!window.confirm('确定退出所有设备吗？这会立即使其他浏览器中的管理会话失效，需要重新登录。')) {
+        return;
+      }
+      const button = byId<HTMLButtonElement>('logout-all');
+      button.disabled = true;
+      try {
+        await logout({ all: true });
+        window.location.replace('/login');
+      } catch (error) {
+        toast(errorText(error, '操作失败'), 'error');
+        button.disabled = false;
+      }
+    })();
+  });
+
   byId('backup-run').addEventListener('click', () => {
     void (async () => {
       const button = byId<HTMLButtonElement>('backup-run');
@@ -198,7 +261,7 @@ export async function initApp(): Promise<void> {
 const TAB_KEY = 'pih_active_tab';
 
 /** Switch between panels, remembering the choice across reloads. */
-export function initTabs(): void {
+export function initTabs(): (name: string) => void {
   const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.tab'));
 
   function activate(name: string): void {
@@ -235,6 +298,7 @@ export function initTabs(): void {
     'upload';
 
   activate(known.includes(initial) ? initial : 'upload');
+  return activate;
 }
 
 // Queue rendering
@@ -467,8 +531,10 @@ function showNewToken(token: string): void {
 
 async function refreshBackup(): Promise<void> {
   const host = byId('backup-status');
+  const download = byId('backup-download');
   try {
     const data = await backupStatus();
+    download.hidden = !data.exists;
 
     if (!data.exists) {
       replace(host, [
@@ -494,6 +560,7 @@ async function refreshBackup(): Promise<void> {
       ),
     );
   } catch (error) {
+    download.hidden = true;
     replace(host, [
       el('p', { class: 'empty-state', text: errorText(error, '读取备份状态失败') }),
     ]);

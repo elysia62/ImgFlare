@@ -30,3 +30,4 @@ jobs:
       - run: bun run verify
         env:
           WRANGLER_SEND_METRICS: 'false'
+      - run: git diff --exit-code web/userscript/image-uploader.user.js

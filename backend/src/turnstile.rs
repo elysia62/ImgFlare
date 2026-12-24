@@ -4,12 +4,13 @@
 //! server-side against `siteverify`. A front-end-only check would be trivially
 //! bypassed.
 
-use crate::config::secret;
+use crate::config::turnstile_secret;
 use crate::error::{ApiError, ApiResult};
 use serde::Deserialize;
 use worker::{Env, Fetch, Method, Request, RequestInit};
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const TURNSTILE_TIMEOUT_MS: u32 = 10_000;
 
 #[derive(Deserialize)]
 struct SiteVerifyResponse {
@@ -24,7 +25,7 @@ pub async fn verify(env: &Env, token: &str, remote_ip: Option<&str>) -> ApiResul
         return Err(ApiError::Forbidden("turnstile_missing"));
     }
 
-    let secret_key = secret(env, "TURNSTILE_SECRET")?;
+    let secret_key = turnstile_secret(env)?;
 
     let mut form: Vec<(&str, &str)> = vec![("secret", secret_key.as_str()), ("response", token)];
     if let Some(ip) = remote_ip {
@@ -39,15 +40,13 @@ pub async fn verify(env: &Env, token: &str, remote_ip: Option<&str>) -> ApiResul
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(body.into()));
 
-    let mut req =
-        Request::new_with_init(SITEVERIFY, &init).map_err(|e| ApiError::Internal(e.to_string()))?;
-    req.headers_mut()
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .set("Content-Type", "application/x-www-form-urlencoded")
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut req = Request::new_with_init(SITEVERIFY, &init)?;
+    req.headers_mut()?
+        .set("Content-Type", "application/x-www-form-urlencoded")?;
 
+    let signal = crate::utils::timeout_signal(TURNSTILE_TIMEOUT_MS)?;
     let mut resp = Fetch::Request(req)
-        .send()
+        .send_with_signal(&signal)
         .await
         .map_err(|e| ApiError::Internal(format!("turnstile request failed: {e}")))?;
 

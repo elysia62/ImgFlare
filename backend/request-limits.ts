@@ -1,21 +1,35 @@
 // Limit the actual incoming stream before multipart parsing can allocate files.
 const UPLOAD_LIMIT = 50 * 1024 * 1024 + 512 * 1024;
 const THUMBNAIL_LIMIT = 256 * 1024 + 64 * 1024;
+
 // Bound multipart buffers in each isolate. Queued request bodies remain unread.
-// This is a memory guard, not persistent application state.
-let active = false;
-const waiting: Array<() => void> = [];
-async function acquire() {
-  if (!active) { active = true; return true; }
-  if (waiting.length >= 3) return false;
-  await new Promise<void>(resolve => waiting.push(resolve));
-  return true;
+// Large original uploads and tiny thumbnail backfills use separate pools so
+// background thumbnails cannot starve or stall behind 50 MiB uploads.
+class Semaphore {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+  private readonly maxActive: number;
+  private readonly maxWaiting: number;
+  constructor(maxActive: number, maxWaiting: number) {
+    this.maxActive = maxActive;
+    this.maxWaiting = maxWaiting;
+  }
+  async acquire(): Promise<boolean> {
+    if (this.active < this.maxActive) { this.active += 1; return true; }
+    if (this.waiting.length >= this.maxWaiting) return false;
+    await new Promise<void>(resolve => this.waiting.push(resolve));
+    return true;
+  }
+  release(): void {
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.active = Math.max(0, this.active - 1);
+  }
 }
-function release() {
-  const next = waiting.shift();
-  if (next) next();
-  else active = false;
-}
+
+const uploadSlots = new Semaphore(1, 3);
+const thumbnailSlots = new Semaphore(4, 8);
+
 const tooLarge = () => Response.json({ success: false, error: "file_too_large" }, {
   status: 413, headers: { "Cache-Control": "no-store" },
 });
@@ -26,13 +40,15 @@ export async function fetchWithLimit(
 ): Promise<Response> {
   // Match the Rust router, which strips all leading slashes.
   const path = '/' + new URL(request.url).pathname.replace(/^\/+/, '');
-  const limit = path === "/api/upload" ? UPLOAD_LIMIT
-    : /^\/api\/files\/[^/]+\/thumbnail$/.test(path) ? THUMBNAIL_LIMIT : 0;
+  const isUpload = path === "/api/upload";
+  const isThumbnail = !isUpload && /^\/api\/files\/[^/]+\/thumbnail$/.test(path);
+  const limit = isUpload ? UPLOAD_LIMIT : isThumbnail ? THUMBNAIL_LIMIT : 0;
   if (request.method !== "POST" || !limit) return run(request);
   const length = request.headers.get("Content-Length");
   if (length && /^\d+$/.test(length) && Number(length) > limit) return tooLarge();
   if (!request.body) return run(request);
-  if (!await acquire()) return Response.json({ success: false, error: "upload_busy" }, {
+  const slots = isUpload ? uploadSlots : thumbnailSlots;
+  if (!await slots.acquire()) return Response.json({ success: false, error: "upload_busy" }, {
     status: 429, headers: { "Retry-After": "2", "Cache-Control": "no-store" },
   });
   let received = 0;
@@ -55,6 +71,6 @@ export async function fetchWithLimit(
     if (exceeded) return tooLarge();
     throw error;
   } finally {
-    release();
+    slots.release();
   }
 }

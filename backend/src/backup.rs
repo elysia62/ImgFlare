@@ -7,28 +7,32 @@ use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::r2::{PutOptions, R2};
 use crate::utils::{now_ms, sha256_hex};
+use serde::Serialize;
 use worker::{Delay, Env};
 
 /// Latest backup alias, always pointing at the most recent complete dump.
-pub const LATEST_KEY: &str = "back/latest.sql";
+const LATEST_KEY: &str = "back/latest.sql";
+
+/// Daily backup schedule exposed to the settings UI.
+const BACKUP_CRON: &str = "0 4 * * *";
 
 /// A dated snapshot is kept for this many days, then deleted.
-pub const RETENTION_DAYS: i64 = 3;
+const RETENTION_DAYS: i64 = 3;
 
 /// How many times the whole job is attempted by the cron handler.
-pub const MAX_ATTEMPTS: u32 = 3;
+const MAX_ATTEMPTS: u32 = 3;
 
 /// Storage key for the snapshot taken at `now_ms`.
 ///
 /// One dump per day, so the date alone names it: re-running a manual backup on
 /// the same day overwrites that day's snapshot instead of accumulating copies.
-pub fn snapshot_key_for(now_ms: i64) -> String {
+fn snapshot_key_for(now_ms: i64) -> String {
     let date = crate::s3sign::aws_timestamps(now_ms).0;
     format!("back/{}-{}-{}.sql", &date[0..4], &date[4..6], &date[6..8])
 }
 
 /// Snapshot timestamps at or before this instant are past the retention window.
-pub fn retention_cutoff_ms(now_ms: i64) -> i64 {
+fn retention_cutoff_ms(now_ms: i64) -> i64 {
     now_ms - RETENTION_DAYS * 86_400_000
 }
 
@@ -47,10 +51,8 @@ pub struct BackupReport {
 async fn run_backup(db: &Db, cfg: &Config, owner: &str) -> ApiResult<BackupReport> {
     // --- 1. Produce the dump ----------------------------------------------
     db.renew_backup_lock(owner).await?;
-    let sql = db
-        .export_sql()
-        .await
-        .map_err(|e| ApiError::Internal(format!("D1 SQL export failed: {e}")))?;
+    let _ = db.prune_login_failures().await;
+    let sql = db.export_sql().await?;
 
     if sql.is_empty() {
         return Err(ApiError::Internal(
@@ -119,7 +121,9 @@ async fn retry_backup(db: &Db, cfg: &Config, owner: &str) -> ApiResult<BackupRep
     for attempt in 1..=MAX_ATTEMPTS {
         match run_backup(db, cfg, owner).await {
             Ok(report) => return Ok(report),
-            Err(err @ ApiError::TooManyRequests(_)) => return Err(err),
+            Err(err @ (ApiError::TooManyRequests(_) | ApiError::Unprocessable(_))) => {
+                return Err(err);
+            }
             Err(err) => {
                 last_err = Some(err);
                 if attempt < MAX_ATTEMPTS {
@@ -134,12 +138,14 @@ async fn retry_backup(db: &Db, cfg: &Config, owner: &str) -> ApiResult<BackupRep
 }
 
 /// Metadata describing the current backup, for the admin settings card.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
     pub exists: bool,
     pub size: u64,
     pub sha256: Option<String>,
     pub uploaded_at: Option<i64>,
+    pub cron: &'static str,
 }
 
 /// Read the status of `back/latest.sql` without downloading its body.
@@ -153,12 +159,14 @@ pub async fn read_status(r2: &R2) -> ApiResult<BackupStatus> {
                 .metadata
                 .get("backup-at")
                 .and_then(|v| v.parse::<i64>().ok()),
+            cron: BACKUP_CRON,
         }),
         None => Ok(BackupStatus {
             exists: false,
             size: 0,
             sha256: None,
             uploaded_at: None,
+            cron: BACKUP_CRON,
         }),
     }
 }

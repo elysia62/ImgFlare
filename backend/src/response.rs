@@ -52,8 +52,9 @@ pub fn admin_csp() -> &'static str {
     "default-src 'self'; \
      script-src 'self' https://challenges.cloudflare.com; \
      frame-src 'self' https://challenges.cloudflare.com; \
+     frame-ancestors 'none'; \
      style-src 'self'; \
-     img-src 'self' data: https:; \
+     img-src 'self' data:; \
      connect-src 'self'; \
      form-action 'self'; \
      base-uri 'none'; \

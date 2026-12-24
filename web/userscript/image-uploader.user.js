@@ -18,11 +18,33 @@
 
   // web/shared/thumbnail.ts
   var MAX_SIDE = 384;
+  var MIN_BLOB_BYTES = 24 * 1024;
+  var FULL_DECODE_MAX_BYTES = 512 * 1024;
   async function makeThumbnail(source) {
     if (typeof createImageBitmap !== "function" || typeof document === "undefined") return null;
     let bitmap;
     try {
-      bitmap = await createImageBitmap(source, { resizeWidth: MAX_SIDE, resizeQuality: "medium" });
+      if (source instanceof Blob) {
+        if (source.type === "image/svg+xml" || source.size > 0 && source.size <= MIN_BLOB_BYTES) {
+          return null;
+        }
+        if (source.size <= FULL_DECODE_MAX_BYTES) {
+          bitmap = await createImageBitmap(source);
+          if (Math.max(bitmap.width, bitmap.height) <= MAX_SIDE) return null;
+        } else {
+          bitmap = await createImageBitmap(source, { resizeWidth: MAX_SIDE, resizeQuality: "medium" });
+        }
+      } else {
+        const width = source.naturalWidth;
+        const height = source.naturalHeight;
+        if (!width || !height || Math.max(width, height) <= MAX_SIDE) return null;
+        const scale2 = MAX_SIDE / Math.max(width, height);
+        bitmap = await createImageBitmap(source, {
+          resizeWidth: Math.max(1, Math.round(width * scale2)),
+          resizeHeight: Math.max(1, Math.round(height * scale2)),
+          resizeQuality: "medium"
+        });
+      }
       const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
       const canvas = document.createElement("canvas");
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
@@ -32,6 +54,7 @@
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.78));
       if (!blob || blob.size > 256 * 1024) return null;
+      if (source instanceof Blob && source.size > 0 && blob.size >= source.size) return null;
       const extension = blob.type === "image/webp" ? "webp" : "png";
       return new File([blob], `preview.${extension}`, { type: blob.type });
     } catch {
@@ -51,11 +74,14 @@
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
   function renamePastedImage(file) {
-    if (file.name !== "blob" && !PASTED_IMAGE_NAME.test(file.name)) return file;
-    const type = file.type.split("/")[1] || "png";
+    if (file.name && file.name !== "blob" && !PASTED_IMAGE_NAME.test(file.name)) return file;
+    const mime = (file.type.split(";")[0] ?? "").trim().toLowerCase();
+    const type = mime.split("/")[1] || "png";
     const ext = { jpeg: "jpg", "svg+xml": "svg", "x-icon": "ico", "vnd.microsoft.icon": "ico" }[type] ?? type;
-    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
-    return new File([file], `pasted-${stamp}.${ext}`, { type: file.type });
+    const iso = (/* @__PURE__ */ new Date()).toISOString();
+    const stamp = iso.replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
+    const ms = iso.slice(20, 23);
+    return new File([file], `pasted-${stamp}-${ms}.${ext}`, { type: file.type });
   }
 
   // web/shared/api.ts

@@ -18,6 +18,8 @@ const PAIRS: Array<{ rust: [string, string]; ts: [string]; note: string }> = [
   { rust: ["backend/src/tokens.rs", "TokenInfo"], ts: ["ApiToken"], note: "GET /api/tokens" },
   { rust: ["backend/src/tokens.rs", "CreatedToken"], ts: ["CreatedToken"], note: "POST /api/tokens" },
   { rust: ["backend/src/upload.rs", "CheckResponse"], ts: ["DuplicateCheckResult"], note: "POST /api/upload/check" },
+  { rust: ["backend/src/backup.rs", "BackupStatus"], ts: ["BackupStatus"], note: "GET /api/backup/status" },
+  { rust: ["backend/src/router.rs", "MeResponse"], ts: ["MeResponse"], note: "GET /api/me" },
 ];
 
 const toCamel = (s: string) => s.replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase());
@@ -88,8 +90,8 @@ for (const { rust, ts, note } of PAIRS) {
   if (!r.camel && missingInTs.length) {
     console.log(`      Rust 结构体缺少 #[serde(rename_all = "camelCase")]`);
   }
-  for (const f of missingInTs) console.log(`      前端读取的 "${f}" 在后端不存在`);
-  for (const f of missingInRust) console.log(`      后端返回的 "${f}" 前端未声明`);
+  for (const f of missingInTs) console.log(`      后端返回的 "${f}" 前端未声明`);
+  for (const f of missingInRust) console.log(`      前端读取的 "${f}" 在后端不存在`);
 }
 
 console.log();

@@ -46,7 +46,7 @@ R2 使用 S3 API，不需要绑定。[init_01.sql](backend/migrations/init_01.sq
 
 已有部署升级：保持 Deploy command 为 `bun run deploy`，重新部署即可。脚本会自动执行 `init_03.sql` 和 `init_04.sql`，新增缩略图索引和备份任务锁，并清理冗余索引与旧 Token 时间戳记录，不需要重建数据库或重跑初始化。直接使用 `wrangler deploy` 时，需先运行 `bun run db:migrate:remote`。
 
-`SESSION_SECRET` 生成一次后保持不变；修改它会使已有登录失效。会话有效期为 7 天。同一 IP 在 15 分钟内最多尝试登录 8 次，成功登录后重置计数；并发请求和人机验证失败也计入次数。
+`SESSION_SECRET` 生成一次后保持不变；修改它会使已有登录失效。会话有效期为 7 天，可在后台「设置 → 会话安全」中一键退出所有设备。同一 IP（IPv6 按 `/64` 归并）在 15 分钟内最多尝试登录 8 次，全站同窗口最多 32 次，成功登录后重置计数；并发请求和人机验证失败也计入次数。
 
 部署后打开 `/login`。可在 Worker 的 **Domains & Routes** 中绑定自定义域名，并同步添加到 Turnstile 允许的域名中。
 

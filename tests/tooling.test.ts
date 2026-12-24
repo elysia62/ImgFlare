@@ -111,6 +111,22 @@ test('multipart parsing is bounded per isolate and permits are released on error
   for (const response of await Promise.all(queued)) assert.equal(await response.text(),'small');
   assert.equal(entered,4);
 });
+test('thumbnail requests do not stall behind an in-flight large upload', async () => {
+  const { promise: held, resolve: releaseUpload } = Promise.withResolvers<void>();
+  const upload = fetchWithLimit(new Request('https://test/api/upload', { method: 'POST', body: 'big' }), async () => {
+    await held;
+    return new Response('uploaded');
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const thumb = await fetchWithLimit(
+    new Request('https://test/api/files/id/thumbnail', { method: 'POST', body: 'thumb' }),
+    async request => new Response(await request.text()),
+  );
+  assert.equal(thumb.status, 200);
+  assert.equal(await thumb.text(), 'thumb');
+  releaseUpload();
+  assert.equal(await (await upload).text(), 'uploaded');
+});
 test('watcher coalesces edits, serializes builds and retries after failures', async () => {
   const { promise: held, resolve: release } = Promise.withResolvers<void>();
   const runs: Change[][] = [];

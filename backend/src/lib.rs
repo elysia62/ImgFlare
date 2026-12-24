@@ -61,7 +61,9 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             worker::console_log!("{}", serde_json::json!({"event":"backup_completed", "bytes":report.bytes, "sha256":report.sha256}));
             return Ok(()); // The backup already ran cleanup.
         }
-        cleanup::run(&db, &r2::R2::new(&cfg.r2)).await
+        cleanup::run(&db, &r2::R2::new(&cfg.r2)).await?;
+        let _ = db.prune_login_failures().await;
+        Ok(())
     }.await;
     if let Err(err) = result {
         worker::console_error!("scheduled maintenance failed: {err}");

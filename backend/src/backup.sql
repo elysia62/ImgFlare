@@ -24,6 +24,7 @@ WITH rows(statement) AS (
     'CAST(X''' || hex(key) || ''' AS TEXT),' ||
     'CAST(X''' || hex(value) || ''' AS TEXT));'
   FROM kv_meta
+  WHERE key NOT LIKE 'login\_fail%' ESCAPE '\'
   UNION ALL
   SELECT 'INSERT INTO cleanup_jobs(r2_key,not_before,created_at) VALUES (' ||
     'CAST(X''' || hex(r2_key) || ''' AS TEXT),' || quote(not_before) || ',' || quote(created_at) || ');'

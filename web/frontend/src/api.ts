@@ -16,11 +16,12 @@ export { ApiError, parseUploadResult } from '../../shared/api.js';
 
 /** Perform a request and unwrap the `{ success, data }` envelope. */
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const timeout = AbortSignal.timeout(path === '/api/backup/run' ? 120_000 : 15_000);
   let response: Response;
   try {
     response = await fetch(path, {
       ...init,
-      signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(path === '/api/backup/run' ? 120_000 : 15_000)]) : AbortSignal.timeout(path === '/api/backup/run' ? 120_000 : 15_000),
+      signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
       credentials: 'same-origin',
       headers: {
         Accept: 'application/json',
@@ -54,8 +55,11 @@ export function login(
   });
 }
 
-export function logout(): Promise<void> {
-  return request<void>('/api/logout', { method: 'POST' });
+export function logout(options?: { all?: boolean }): Promise<void> {
+  return request<void>('/api/logout', {
+    method: 'POST',
+    ...(options?.all ? { body: JSON.stringify({ all: true }) } : {}),
+  });
 }
 
 export function me(): Promise<MeResponse> {

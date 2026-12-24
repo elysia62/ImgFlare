@@ -35,8 +35,8 @@ impl Config {
         let turnstile_site_key = required(env, "TURNSTILE_SITE_KEY")?;
         let r2 = R2Settings {
             account_id: required(env, "R2_ACCOUNT_ID")?,
-            access_key_id: required(env, "R2_ACCESS_KEY_ID")?,
-            secret_access_key: required(env, "R2_SECRET_ACCESS_KEY")?,
+            access_key_id: required_secret(env, "R2_ACCESS_KEY_ID")?,
+            secret_access_key: required_secret(env, "R2_SECRET_ACCESS_KEY")?,
             bucket: bucket_name(env, "R2_BUCKET")?,
         };
 
@@ -53,14 +53,14 @@ pub fn public_url(origin: &str, r2_key: &str) -> String {
 }
 
 /// Read a required string. Dashboard variables and secrets are both strings.
-pub fn var(env: &Env, key: &'static str) -> ApiResult<String> {
+fn var(env: &Env, key: &'static str) -> ApiResult<String> {
     env.var(key)
         .map(|v| v.to_string())
         .map_err(|_| ApiError::Internal(format!("missing required variable {key}")))
 }
 
 /// Read a required secret. Same storage as a variable; the name marks it as one.
-pub fn secret(env: &Env, key: &'static str) -> ApiResult<String> {
+fn secret(env: &Env, key: &'static str) -> ApiResult<String> {
     env.secret(key)
         .map(|v| v.to_string())
         .map_err(|_| ApiError::Internal(format!("missing required secret {key}")))
@@ -73,6 +73,30 @@ fn required(env: &Env, key: &'static str) -> ApiResult<String> {
         return Err(ApiError::Internal(format!("{key} is not set")));
     }
     Ok(trimmed.to_string())
+}
+
+fn required_secret(env: &Env, key: &'static str) -> ApiResult<String> {
+    let value = secret(env, key)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with("YOUR_") {
+        return Err(ApiError::Internal(format!("{key} is not set")));
+    }
+    Ok(value)
+}
+
+/// Trimmed admin username, failing closed on empty or placeholder values.
+pub fn admin_username(env: &Env) -> ApiResult<String> {
+    required(env, "ADMIN_USERNAME")
+}
+
+/// Admin password, failing closed on empty or placeholder values.
+pub fn admin_password(env: &Env) -> ApiResult<String> {
+    required_secret(env, "ADMIN_PASSWORD")
+}
+
+/// Turnstile secret key, failing closed on empty or placeholder values.
+pub fn turnstile_secret(env: &Env) -> ApiResult<String> {
+    Ok(required_secret(env, "TURNSTILE_SECRET")?.trim().to_string())
 }
 
 fn bucket_name(env: &Env, key: &'static str) -> ApiResult<String> {
